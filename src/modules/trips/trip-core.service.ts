@@ -1,0 +1,392 @@
+import { Injectable, NotFoundException, ConflictException, UnprocessableEntityException } from '@nestjs/common';
+import { Prisma, TripStatus, VehicleEventType } from '@prisma/client';
+import { PrismaService } from '../../infrastructure/database/prisma.service';
+import { OutboxService } from '../../infrastructure/messaging/outbox.service';
+import {
+  ACTIVE_TRIP_STATUSES,
+  DEFAULT_COMPANY,
+  DOCUMENT_SERIES,
+  ERROR_CODES,
+  KAFKA_EVENTS,
+  KAFKA_TOPICS,
+  LIVE_STOP_STATUSES,
+  PRE_RELEASE_STATUSES,
+} from '../../common/constants/business.constants';
+import { calendarYear } from '../../common/utils/date.util';
+import { toNumber } from '../../common/utils/money.util';
+
+type Tx = Prisma.TransactionClient;
+
+export const TRIP_DETAIL_INCLUDE = {
+  vehicle: true,
+  stagingBay: true,
+  takenFromYard: true,
+  parkedAtYard: true,
+  recordedYard: true,
+  stops: {
+    orderBy: { priority: 'asc' },
+    include: { lines: { orderBy: { sku: 'asc' } }, pod: { include: { collections: true } } },
+  },
+} satisfies Prisma.DeliveryTripInclude;
+
+export type TripDetail = Prisma.DeliveryTripGetPayload<{ include: typeof TRIP_DETAIL_INCLUDE }>;
+export type StopDetail = TripDetail['stops'][number];
+
+/**
+ * Shared trip plumbing: lookups, numbering, guarded status moves, vehicle history and events.
+ */
+@Injectable()
+export class TripCoreService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly outbox: OutboxService,
+  ) {}
+
+  async findTripOrThrow(id: string, tx: Tx = this.prisma): Promise<TripDetail> {
+    const trip = await tx.deliveryTrip.findUnique({ where: { id }, include: TRIP_DETAIL_INCLUDE });
+    if (!trip) {
+      throw new NotFoundException({ error: ERROR_CODES.TRIP_NOT_FOUND, message: `Trip ${id} does not exist` });
+    }
+    return trip;
+  }
+
+  /**
+   * A trip on the caller's book. The other company's trip reads as not found, so ids can't be probed.
+   */
+  async findCompanyTripOrThrow(id: string, companyId: string): Promise<TripDetail> {
+    const trip = await this.findTripOrThrow(id);
+    if (trip.companyId !== companyId) {
+      throw new NotFoundException({ error: ERROR_CODES.TRIP_NOT_FOUND, message: `Trip ${id} does not exist` });
+    }
+    return trip;
+  }
+
+  assertStopInCompany(stop: { orderId: string; trip: { companyId: string } }, companyId: string) {
+    if (stop.trip.companyId !== companyId) {
+      throw new NotFoundException({ error: ERROR_CODES.STOP_NOT_FOUND, message: `Order ${stop.orderId} is not on any active trip` });
+    }
+  }
+
+  /**
+   * The live stop (on an active trip) currently carrying an order, if any.
+   */
+  findLiveStop(orderId: string, tx: Tx = this.prisma) {
+    return tx.tripStop.findFirst({
+      where: { orderId, status: { in: LIVE_STOP_STATUSES }, trip: { status: { in: ACTIVE_TRIP_STATUSES } } },
+      include: { trip: { include: { vehicle: true } }, lines: true },
+    });
+  }
+
+  async findLiveStopOrThrow(orderId: string, tx: Tx = this.prisma) {
+    const stop = await this.findLiveStop(orderId, tx);
+    if (!stop) {
+      throw new NotFoundException({
+        error: ERROR_CODES.STOP_NOT_FOUND,
+        message: `Order ${orderId} is not on any active trip`,
+      });
+    }
+    return stop;
+  }
+
+  assertTripStatus(trip: { tripNumber: string; status: TripStatus }, allowed: TripStatus[], code: string = ERROR_CODES.TRIP_INVALID_STATE) {
+    if (!allowed.includes(trip.status)) {
+      throw new ConflictException({
+        error: code,
+        message: `${trip.tripNumber} is ${trip.status}; expected ${allowed.join(' or ')}`,
+        details: { tripNumber: trip.tripNumber, status: trip.status },
+      });
+    }
+  }
+
+  /** One entry of the activity log, in the transaction that makes the change. */
+  audit(
+    tx: Tx,
+    entry: { action: string; detail: string; actorId: string; companyId?: string | null; tripId?: string | null; fromTripId?: string | null; orderId?: string | null; vehicleId?: string | null; yardId?: string | null; transferId?: string | null },
+  ) {
+    return tx.tripAuditLog.create({ data: entry });
+  }
+
+  /**
+   * A vehicle and its driver are busy from assignment until the trip closes, in either book, and a vehicle also until its
+   * transfer is received. Inside the transaction that assigns, behind locks, so two desks cannot both take the same truck.
+   */
+  async assertFree(tx: Tx, vehicle: { id: string; regNumber: string } | null, driver: { id: string; name: string } | null, exceptTripId?: string) {
+    const except = exceptTripId ? { id: { not: exceptTripId } } : {};
+    if (vehicle) {
+      await tx.$queryRaw`SELECT id FROM vehicles WHERE id = ${vehicle.id} FOR UPDATE`;
+      const onTrip = await tx.deliveryTrip.findFirst({ where: { vehicleId: vehicle.id, status: { in: ACTIVE_TRIP_STATUSES }, ...except }, select: { tripNumber: true } });
+      if (onTrip) {
+        throw new ConflictException({ error: ERROR_CODES.VEHICLE_BUSY, message: `${vehicle.regNumber} is already on an open trip (${onTrip.tripNumber}).` });
+      }
+      const transfer = await tx.vehicleTransfer.findFirst({ where: { vehicleId: vehicle.id, status: 'IN_TRANSIT' }, select: { challanNo: true } });
+      if (transfer) {
+        throw new ConflictException({ error: ERROR_CODES.VEHICLE_BUSY, message: `${vehicle.regNumber} is on transfer ${transfer.challanNo} until the other godown receives it.` });
+      }
+    }
+    if (driver) {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${driver.id}))::text`;
+      const busy = await tx.deliveryTrip.findFirst({ where: { driverId: driver.id, status: { in: ACTIVE_TRIP_STATUSES }, ...except }, select: { tripNumber: true } });
+      if (busy) {
+        throw new ConflictException({ error: ERROR_CODES.DRIVER_BUSY, message: `${driver.name} is already on an open trip (${busy.tripNumber}).` });
+      }
+    }
+  }
+
+  /**
+   * After a stop leaves an unreleased trip: the sign-off no longer stands, and a trip with nothing left on it is
+   * cancelled, which frees its vehicle and driver.
+   */
+  async afterStopLeft(tx: Tx, tripId: string, actorId: string) {
+    const trip = await tx.deliveryTrip.findUnique({ where: { id: tripId }, include: { vehicle: { select: { regNumber: true } } } });
+    if (!trip || !PRE_RELEASE_STATUSES.includes(trip.status)) return;
+    const left = await tx.tripStop.count({ where: { tripId, status: { in: ['PENDING', 'RECHECK'] } } });
+    if (left === 0) {
+      await this.moveStatus(tx, trip, TripStatus.CANCELLED, { loadCheckedAt: null, loadCheckedBy: null, closedAt: new Date() });
+      await this.audit(tx, {
+        action: 'TRIP_CANCELLED',
+        detail: `${trip.tripNumber} cancelled before release: no orders left on ${trip.vehicle.regNumber}`,
+        actorId,
+        companyId: trip.companyId,
+        tripId,
+      });
+      await this.publish(tx, KAFKA_EVENTS.TRIP_CANCELLED, tripId, { tripId, tripNumber: trip.tripNumber, by: actorId });
+    } else if (trip.status === TripStatus.LOAD_CHECKED) {
+      await this.moveStatus(tx, trip, TripStatus.LOADING, { loadCheckedAt: null, loadCheckedBy: null });
+    }
+  }
+
+  /** The stop this order last rode with its invoice, if any: a returned order keeps its freight as invoiced. */
+  lastInvoicedStop(orderId: string) {
+    return this.prisma.tripStop.findFirst({ where: { orderId, invoiceNo: { not: null } }, orderBy: { createdAt: 'desc' }, select: { extraCharges: true } });
+  }
+
+  /**
+   * Optimistic status move: the row must still be in `from`.
+   */
+  async moveStatus(tx: Tx, trip: { id: string; tripNumber: string; status: TripStatus }, to: TripStatus, data: Prisma.DeliveryTripUncheckedUpdateManyInput = {}) {
+    const res = await tx.deliveryTrip.updateMany({ where: { id: trip.id, status: trip.status }, data: { ...data, status: to } });
+    if (res.count !== 1) {
+      throw new ConflictException({
+        error: ERROR_CODES.TRIP_INVALID_STATE,
+        message: `${trip.tripNumber} was modified concurrently; reload and retry`,
+      });
+    }
+  }
+
+  requireReason(reason: string | undefined | null): string {
+    const value = reason?.trim();
+    if (!value) {
+      throw new UnprocessableEntityException({
+        error: ERROR_CODES.OVERRIDE_REASON_REQUIRED,
+        message: 'A reason is mandatory for on-road overrides',
+      });
+    }
+    return value;
+  }
+
+  /**
+   * TRIP-2026-0045, numbered per company within the calendar year; FS trips read TRIP-FS-2026-0001.
+   */
+  async nextTripNumber(tx: Tx, companyId: string): Promise<string> {
+    const year = calendarYear();
+    const value = await this.nextValue(tx, `${DOCUMENT_SERIES.TRIP}:${companyId}:${year}`);
+    const prefix = companyId === DEFAULT_COMPANY ? DOCUMENT_SERIES.TRIP : `${DOCUMENT_SERIES.TRIP}-${companyId}`;
+    return `${prefix}-${year}-${String(value).padStart(4, '0')}`;
+  }
+
+  private async nextValue(tx: Tx, key: string): Promise<number> {
+    const seq = await tx.documentSequence.upsert({
+      where: { key },
+      create: { key, lastValue: 1 },
+      update: { lastValue: { increment: 1 } },
+    });
+    return seq.lastValue;
+  }
+
+  recordVehicleEvent(
+    tx: Tx,
+    data: {
+      vehicleId: string;
+      eventType: VehicleEventType;
+      byUserId: string;
+      tripId?: string | null;
+      fromYardId?: string | null;
+      toYardId?: string | null;
+      odometer?: Prisma.Decimal | number | null;
+      reason?: string | null;
+    },
+  ) {
+    return tx.vehicleHistory.create({ data });
+  }
+
+  /**
+   * `key` is the trip id for every event, so one trip's events reach consumers in order
+   * (a delivery can never overtake the release that created its bill).
+   * Call inside the transaction that makes the change.
+   */
+  async publish(tx: Tx, eventType: string, key: string, payload: Record<string, unknown>) {
+    await this.outbox.add(tx, {
+      topic: KAFKA_TOPICS.LOGISTICS_TRIP_EVENTS,
+      key,
+      headers: { eventType },
+      value: { eventType, ...payload, timestamp: new Date().toISOString() },
+    });
+  }
+
+  toTripSummary(t: Prisma.DeliveryTripGetPayload<{ include: { vehicle: true; _count: { select: { stops: true } } } }>) {
+    return {
+      tripId: t.id,
+      tripNumber: t.tripNumber,
+      companyId: t.companyId,
+      status: t.status,
+      vehicleId: t.vehicleId,
+      vehicleReg: t.vehicle.regNumber,
+      driverId: t.driverId,
+      routeName: t.routeName,
+      collectorId: t.collectorId,
+      stopCount: t._count.stops,
+      loadCheckedAt: t.loadCheckedAt?.toISOString() ?? null,
+      releasedAt: t.releasedAt?.toISOString() ?? null,
+      startedAt: t.startedAt?.toISOString() ?? null,
+      closedAt: t.closedAt?.toISOString() ?? null,
+      createdAt: t.createdAt.toISOString(),
+    };
+  }
+
+  toStopView(s: StopDetail) {
+    const loaded = s.lines.filter((l) => l.loaded).length;
+    return {
+      stopId: s.id,
+      orderId: s.orderId,
+      orderNo: s.orderNo,
+      priority: s.priority,
+      status: s.status,
+      deliveryStatus: s.pod?.podVerifiedAt ? 'POD_VERIFIED' : s.status,
+      statusNote: s.statusNote,
+      customer: {
+        id: s.customerId,
+        name: s.customerName,
+        phone: s.customerPhone,
+        callLink: s.customerPhone ? `tel:${s.customerPhone.replace(/[^\d+]/g, '')}` : null,
+        address: s.customerAddress,
+        gstin: s.customerGstin,
+      },
+      paymentMode: s.paymentMode,
+      paymentTerms: s.paymentMode === 'CREDIT' ? 'CREDIT' : 'COD',
+      grandTotal: toNumber(s.grandTotal),
+      extraCharges: toNumber(s.extraCharges),
+      collectable: toNumber(s.collectable),
+      channel: s.channel,
+      invoiceNo: s.invoiceNo,
+      irn: (s.einvoice as { irn?: string } | null)?.irn ?? null,
+      ewbNo: (s.ewayBill as { ewbNo?: string } | null)?.ewbNo ?? null,
+      loadProgress: { loaded, total: s.lines.length },
+      lines: s.lines.map((l) => ({
+        lineId: l.orderLineId,
+        sku: l.sku,
+        itemName: l.itemName,
+        uom: l.uom,
+        qty: Number(l.qty.toFixed(3)),
+        loaded: l.loaded,
+        loadedBy: l.loadedBy,
+        flagged: l.flagged,
+        flagIssue: l.flagIssue,
+        flagReason: l.flagReason,
+      })),
+      pod: s.pod
+        ? {
+            receiverName: s.pod.receiverName,
+            podPhotoUrl: s.pod.podPhotoUrl,
+            geo: s.pod.geo,
+            notes: s.pod.notes,
+            deliveredAt: s.pod.deliveredAt.toISOString(),
+            podVerifiedAt: s.pod.podVerifiedAt?.toISOString() ?? null,
+            collections: s.pod.collections.map((c) => ({
+              mode: c.mode,
+              amount: toNumber(c.amount),
+              reference: c.reference,
+              bankName: c.bankName,
+              chequeDate: c.chequeDate?.toISOString().slice(0, 10) ?? null,
+              photoUrl: c.photoUrl,
+            })),
+          }
+        : null,
+    };
+  }
+
+  toTripView(t: TripDetail) {
+    const lines = t.stops.flatMap((s) => (s.status === 'PENDING' || s.status === 'RECHECK' ? s.lines : []));
+    const loaded = lines.filter((l) => l.loaded).length;
+    const collections = t.stops.flatMap((s) => (s.pod?.collections ?? []).map((c) => ({ c, s })));
+    const sumOf = (mode: string) => collections.filter(({ c }) => c.mode === mode).reduce((acc, { c }) => acc.plus(c.amount), new Prisma.Decimal(0));
+    return {
+      tripId: t.id,
+      tripNumber: t.tripNumber,
+      companyId: t.companyId,
+      status: t.status,
+      vehicle: {
+        id: t.vehicle.id,
+        regNumber: t.vehicle.regNumber,
+        model: t.vehicle.model,
+        payloadCapacity: toNumber(t.vehicle.payloadCapacity),
+        currentOdometer: toNumber(t.vehicle.currentOdometer),
+        currentYardId: t.vehicle.currentYardId,
+      },
+      driverId: t.driverId,
+      routeName: t.routeName,
+      collectorId: t.collectorId,
+      stagingBay: t.stagingBay ? { id: t.stagingBay.id, name: t.stagingBay.name } : null,
+      securityCheckStatus: t.loadCheckedAt
+        ? `LOAD_CHECKED (${loaded}/${lines.length} lines loaded)`
+        : `PENDING (${loaded}/${lines.length} lines loaded)`,
+      loadCheckedBy: t.loadCheckedBy,
+      securityId: t.securityId,
+      loadCheckedAt: t.loadCheckedAt?.toISOString() ?? null,
+      releasedBy: t.releasedBy,
+      releasedAt: t.releasedAt?.toISOString() ?? null,
+      startOdometer: t.startOdometer === null ? null : toNumber(t.startOdometer),
+      endOdometer: t.endOdometer === null ? null : toNumber(t.endOdometer),
+      totalDistance: t.totalDistance === null ? null : toNumber(t.totalDistance),
+      takenFromYard: t.takenFromYard ? { id: t.takenFromYard.id, name: t.takenFromYard.name } : null,
+      recordedYard: t.recordedYard ? { id: t.recordedYard.id, name: t.recordedYard.name } : null,
+      yardMismatch: t.yardMismatch,
+      parkedAtYard: t.parkedAtYard ? { id: t.parkedAtYard.id, name: t.parkedAtYard.name } : null,
+      // Live as deliveries are made, not only at the close: UPI goes straight to the bank, cheques are never cash
+      cashCollected: toNumber(sumOf('CASH')),
+      chequeTotal: toNumber(sumOf('CHEQUE')),
+      cheques: collections
+        .filter(({ c }) => c.mode === 'CHEQUE')
+        .map(({ c, s }) => ({
+          orderId: s.orderId,
+          invoiceNo: s.invoiceNo,
+          customer: s.customerName,
+          number: c.reference ?? '',
+          bankName: c.bankName ?? '',
+          chequeDate: c.chequeDate?.toISOString().slice(0, 10) ?? '',
+          amount: toNumber(c.amount),
+          photoUrl: c.photoUrl ?? '',
+        })),
+      // Stops the supervisor took off this trip on the road: returned to the depot (movedTo null) or moved
+      removedStops: t.stops
+        .filter((s) => s.status === 'RETURNED_TO_DEPOT' || s.status === 'MOVED')
+        .map((s) => ({
+          orderId: s.orderId,
+          orderNo: s.orderNo,
+          invoiceNo: s.invoiceNo,
+          customer: s.customerName,
+          movedTo: s.status === 'MOVED' ? s.movedToTrip : null,
+          detail: s.statusNote,
+          at: s.updatedAt.toISOString(),
+        })),
+      collected: {
+        cash: t.cashCollected === null ? null : toNumber(t.cashCollected),
+        upi: t.upiCollected === null ? null : toNumber(t.upiCollected),
+        cheque: t.chequeCollected === null ? null : toNumber(t.chequeCollected),
+      },
+      stops: t.stops.map((s) => this.toStopView(s)),
+      startedAt: t.startedAt?.toISOString() ?? null,
+      closedAt: t.closedAt?.toISOString() ?? null,
+      createdAt: t.createdAt.toISOString(),
+    };
+  }
+}

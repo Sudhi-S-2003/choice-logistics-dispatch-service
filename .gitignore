@@ -1,0 +1,13 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+# The upload folder at the top of the service, and not src/infrastructure/storage, which is code
+/storage/

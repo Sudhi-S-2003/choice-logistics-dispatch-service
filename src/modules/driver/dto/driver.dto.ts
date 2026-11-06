@@ -1,0 +1,106 @@
+import {
+  IsString,
+  IsNotEmpty,
+  IsOptional,
+  IsIn,
+  IsNumber,
+  IsArray,
+  ArrayMaxSize,
+  ValidateNested,
+  Matches,
+  MaxLength,
+  Min,
+  Max,
+} from 'class-validator';
+import { Type } from 'class-transformer';
+import { TripStatus } from '@prisma/client';
+import { COLLECTION_MODES } from '../../../common/constants/business.constants';
+import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
+import { CsvIn } from '../../../common/dto/list-query';
+
+export class MyTripsQueryDto extends PaginationQueryDto {
+  // Defaults to everything but cancelled trips, newest first
+  @CsvIn(Object.values(TripStatus))
+  status?: string[];
+}
+
+export class StartTripDto {
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(99999999)
+  startOdometer: number;
+
+  @IsString()
+  @IsNotEmpty()
+  takenFromYardId: string;
+}
+
+export class CollectionDto {
+  @IsIn(COLLECTION_MODES)
+  mode: string;
+
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(9999999999)
+  amount: number;
+
+  // UPI reference, or the 6-digit cheque number
+  @IsOptional()
+  @IsString()
+  reference?: string;
+
+  @IsOptional()
+  @IsString()
+  bankName?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'chequeDate must be a YYYY-MM-DD date' })
+  chequeDate?: string;
+
+  // Mandatory for cheques: base64 data URL from the camera or an uploaded image URL
+  @IsOptional()
+  @IsString()
+  photoUrl?: string;
+}
+
+export class DeliverOrderDto {
+  // Mandatory (422 POD_PHOTO_MANDATORY when missing or not an image)
+  @IsOptional()
+  @IsString()
+  podPhotoUrl?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  receiverName: string;
+
+  @IsOptional()
+  @IsString()
+  notes?: string;
+
+  // What the phone reported, when it could; a delivery never waits for GPS
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  geo?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @ValidateNested({ each: true })
+  @Type(() => CollectionDto)
+  collection: CollectionDto[] = [];
+}
+
+export class CompleteTripDto {
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(99999999)
+  endOdometer: number;
+
+  @IsString()
+  @IsNotEmpty()
+  parkedAtYardId: string;
+}

@@ -1,0 +1,372 @@
+datasource db {
+  provider   = "postgresql"
+  url        = env("LOGISTICS_DATABASE_URL")
+  extensions = [pg_trgm]
+}
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+enum TripStatus {
+  LOADING
+  LOAD_CHECKED
+  STAGED
+  OUT_FOR_DELIVERY
+  TRIP_CLOSED
+  CANCELLED
+}
+
+enum VehicleStatus {
+  AVAILABLE
+  ON_TRIP
+  MAINTENANCE
+}
+
+enum YardKind {
+  PARKING
+  STAGING_BAY
+}
+
+enum StopStatus {
+  PENDING
+  RECHECK
+  DELIVERED
+  RETURNED_TO_DEPOT
+  REMOVED
+  MOVED
+}
+
+enum VehicleEventType {
+  TRIP_ASSIGNED
+  TRIP_STARTED
+  YARD_MISMATCH
+  TRIP_CLOSED
+  RELOCATED
+  TRANSFER_DISPATCHED
+  TRANSFER_RECEIVED
+}
+
+enum OverrideAction {
+  ADD_STOP
+  REMOVE_STOP
+  MOVE_STOP
+  RESEQUENCE
+}
+
+model Vehicle {
+  id              String           @id @default(uuid())
+  regNumber       String           @unique
+  model           String
+  payloadCapacity Decimal          @db.Decimal(10, 2) // Kg
+  currentOdometer Decimal          @db.Decimal(10, 2)
+  status          VehicleStatus    @default(AVAILABLE)
+  currentYardId   String?
+  currentYard     Yard?            @relation("VehicleCurrentYard", fields: [currentYardId], references: [id])
+  trips           DeliveryTrip[]
+  history         VehicleHistory[]
+  transfers       VehicleTransfer[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @default(now()) @updatedAt
+
+  @@index([status, regNumber])
+  @@index([currentYardId])
+  @@map("vehicles")
+}
+
+// Parking yards (Chackai Yard, Pettah Depot) and loading staging bays at the gate
+model Yard {
+  id            String           @id @default(uuid())
+  name          String
+  kind          YardKind         @default(PARKING)
+  active        Boolean          @default(true)
+  vehicles      Vehicle[]        @relation("VehicleCurrentYard")
+  departedTrips DeliveryTrip[]   @relation("TakenFromYard")
+  arrivedTrips  DeliveryTrip[]   @relation("ParkedAtYard")
+  stagedTrips   DeliveryTrip[]   @relation("StagingBay")
+  historyFrom   VehicleHistory[] @relation("HistoryFromYard")
+  historyTo     VehicleHistory[] @relation("HistoryToYard")
+  recordedTrips DeliveryTrip[]   @relation("RecordedYard")
+  createdAt     DateTime         @default(now())
+
+  @@index([kind, active])
+  @@map("yards")
+}
+
+model DeliveryTrip {
+  id              String            @id @default(uuid())
+  tripNumber      String            @unique
+  companyId       String            @default("CTL") // CTL | FS: a trip carries one company's invoices
+  vehicleId       String
+  vehicle         Vehicle           @relation(fields: [vehicleId], references: [id])
+  driverId        String
+  routeName       String
+  startOdometer   Decimal?          @db.Decimal(10, 2)
+  endOdometer     Decimal?          @db.Decimal(10, 2)
+  totalDistance   Decimal?          @db.Decimal(10, 2)
+  status          TripStatus        @default(LOADING)
+  assignedBy      String
+  loadCheckedBy   String?
+  loadCheckedAt   DateTime?
+  releasedBy      String?
+  releasedAt      DateTime?
+  securityId      String?
+  // Who receives the driver's cash at trip close; null = the billing counter
+  collectorId     String?
+  stagingBayId    String?
+  stagingBay      Yard?             @relation("StagingBay", fields: [stagingBayId], references: [id])
+  takenFromYardId String?
+  takenFromYard   Yard?             @relation("TakenFromYard", fields: [takenFromYardId], references: [id])
+  // Where the vehicle was recorded when the trip started (differs from takenFrom = yard mismatch)
+  recordedYardId  String?
+  recordedYard    Yard?             @relation("RecordedYard", fields: [recordedYardId], references: [id])
+  yardMismatch    Boolean           @default(false)
+  parkedAtYardId  String?
+  parkedAtYard    Yard?             @relation("ParkedAtYard", fields: [parkedAtYardId], references: [id])
+  cashCollected   Decimal?          @db.Decimal(12, 2)
+  upiCollected    Decimal?          @db.Decimal(12, 2)
+  chequeCollected Decimal?          @db.Decimal(12, 2)
+  stops           TripStop[]
+  overrides       TripOverrideLog[]
+  history         VehicleHistory[]
+  startedAt       DateTime?
+  closedAt        DateTime?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  @@index([companyId, status, createdAt(sort: Desc)])
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([companyId, driverId, status])
+  @@index([companyId, closedAt(sort: Desc)]) // Dashboard: trips closed in a period
+  @@index([driverId, status]) // A driver is busy in either book
+  @@index([vehicleId, status])
+  @@index([stagingBayId, status])
+  @@index([tripNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "delivery_trips_trip_number_trgm")
+  @@index([routeName(ops: raw("gin_trgm_ops"))], type: Gin, map: "delivery_trips_route_name_trgm")
+  @@map("delivery_trips")
+}
+
+model TripStop {
+  id                String           @id @default(uuid())
+  tripId            String
+  trip              DeliveryTrip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  orderId           String
+  priority          Int
+  extraCharges      Decimal          @default(0) @db.Decimal(10, 2)
+  status            StopStatus       @default(PENDING)
+  // Snapshot from order-sales / customer contract views at assignment (AGENT.md §3.5)
+  orderNo           String
+  customerId        String
+  customerName      String
+  customerPhone     String?
+  customerAddress   String?
+  customerGstin     String?
+  customerStateCode String?
+  distanceKm        Decimal?         @db.Decimal(8, 2)
+  paymentMode       String // CASH | UPI | CREDIT
+  grandTotal        Decimal          @db.Decimal(12, 2)
+  // Amount the driver must collect (COD); 0 for credit terms
+  collectable       Decimal          @db.Decimal(12, 2)
+  isInterState      Boolean          @default(false)
+  channel           String? // INSTITUTIONAL | RETAIL | LULU
+  seriesPrefix      String? // CW, CR, CLU, FW, FR, FLU
+  invoiceNo         String?
+  einvoice          Json?
+  ewayBill          Json?
+  statusNote        String?
+  // Printed number of the trip this stop moved to, when status is MOVED
+  movedToTrip       String?
+  lines             TripStopLine[]
+  pod               ProofOfDelivery?
+  deliveredAt       DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @default(now()) @updatedAt
+
+  @@unique([tripId, orderId])
+  @@index([orderId, status])
+  @@map("trip_stops")
+}
+
+// Security gate checklist: one row per order line loaded on the truck
+model TripStopLine {
+  id          String    @id @default(uuid())
+  stopId      String
+  stop        TripStop  @relation(fields: [stopId], references: [id], onDelete: Cascade)
+  orderLineId String
+  sku         String
+  itemName    String
+  uom         String
+  qty         Decimal   @db.Decimal(12, 3)
+  loaded      Boolean   @default(false)
+  loadedBy    String?
+  loadedAt    DateTime?
+  flagged     Boolean   @default(false)
+  flagIssue   String? // SHORT | MISSING | DAMAGED
+  flagReason  String?
+  foundQty    Decimal?  @db.Decimal(12, 3)
+
+  @@unique([stopId, orderLineId])
+  @@index([orderLineId])
+  @@map("trip_stop_lines")
+}
+
+model ProofOfDelivery {
+  id            String               @id @default(uuid())
+  stopId        String               @unique
+  stop          TripStop             @relation(fields: [stopId], references: [id], onDelete: Cascade)
+  tripId        String
+  orderId       String
+  driverId      String
+  receiverName  String
+  podPhotoUrl   String
+  // What the phone reported, when it could: a delivery never waits for GPS. Lat and lng are filled when it reads as "lat,lng"
+  geo           String?
+  geoLat        Decimal?             @db.Decimal(9, 6)
+  geoLng        Decimal?             @db.Decimal(9, 6)
+  notes         String?
+  collections   DeliveryCollection[]
+  deliveredAt   DateTime             @default(now())
+  // Set once by choice.scan.pod_verified: the signed POD document was checked in document-scan-service
+  podVerifiedAt DateTime?
+  podVerifiedBy String?
+  podDocumentId String?
+
+  @@index([tripId])
+  @@index([orderId])
+  @@map("proofs_of_delivery")
+}
+
+// On-road COD collections; cheques need number, bank, date and a photo
+model DeliveryCollection {
+  id         String          @id @default(uuid())
+  podId      String
+  pod        ProofOfDelivery @relation(fields: [podId], references: [id], onDelete: Cascade)
+  tripId     String
+  mode       String // CASH | UPI | CHEQUE
+  amount     Decimal         @db.Decimal(12, 2)
+  reference  String? // UPI ref or 6-digit cheque number
+  bankName   String?
+  chequeDate DateTime?       @db.Date
+  photoUrl   String?
+
+  @@index([tripId, mode])
+  @@index([podId])
+  @@map("delivery_collections")
+}
+
+model VehicleHistory {
+  id         String           @id @default(uuid())
+  vehicleId  String
+  vehicle    Vehicle          @relation(fields: [vehicleId], references: [id])
+  eventType  VehicleEventType
+  tripId     String?
+  trip       DeliveryTrip?    @relation(fields: [tripId], references: [id])
+  fromYardId String?
+  fromYard   Yard?            @relation("HistoryFromYard", fields: [fromYardId], references: [id])
+  toYardId   String?
+  toYard     Yard?            @relation("HistoryToYard", fields: [toYardId], references: [id])
+  odometer   Decimal?         @db.Decimal(10, 2)
+  reason     String?
+  byUserId   String
+  at         DateTime         @default(now())
+
+  @@index([vehicleId, eventType, at(sort: Desc)])
+  @@index([eventType, at(sort: Desc)]) // Dashboard and activity: mismatches in a period
+  @@index([vehicleId, at(sort: Desc)])
+  @@index([tripId])
+  @@map("vehicle_history")
+}
+
+// Append-only audit of supervisor on-road overrides
+model TripOverrideLog {
+  id       String         @id @default(uuid())
+  tripId   String
+  trip     DeliveryTrip   @relation(fields: [tripId], references: [id])
+  orderId  String?
+  action   OverrideAction
+  toTripId String?
+  reason   String
+  byUserId String
+  at       DateTime       @default(now())
+
+  @@index([tripId, at])
+  @@map("trip_override_logs")
+}
+
+// What happened on trips, stops, yards and vehicles, in the words the activity log shows. Append-only. Read through
+// v_trip_audit. companyId is null for yards and vehicles, which both books share.
+model TripAuditLog {
+  id         String   @id @default(uuid())
+  companyId  String?
+  action     String
+  detail     String
+  actorId    String
+  tripId     String?
+  fromTripId String?
+  orderId    String?
+  vehicleId  String?
+  yardId     String?
+  transferId String?
+  at         DateTime @default(now())
+
+  @@index([companyId, at(sort: Desc)])
+  @@index([tripId, at])
+  @@index([orderId, at])
+  @@index([action, at(sort: Desc)])
+  @@map("trip_audit_logs")
+}
+
+// G2G transfers as they concern a vehicle, kept from inventory-godown-service's events. A vehicle on one is busy until it is received.
+model VehicleTransfer {
+  id              String    @id // The transfer's id in inventory-godown-service
+  companyId       String
+  challanNo       String
+  vehicleId       String
+  vehicle         Vehicle   @relation(fields: [vehicleId], references: [id])
+  status          String // IN_TRANSIT | RECEIVED
+  route           String?
+  takenFromYardId String?
+  // Where the vehicle was recorded when it left (differs from takenFrom = yard mismatch)
+  recordedYardId  String?
+  yardMismatch    Boolean   @default(false)
+  parkedAtYardId  String?
+  createdBy       String
+  receivedBy      String?
+  dispatchedAt    DateTime
+  receivedAt      DateTime?
+
+  @@index([vehicleId, status])
+  @@index([vehicleId, dispatchedAt(sort: Desc)])
+  @@index([yardMismatch])
+  @@map("vehicle_transfers")
+}
+
+// Atomic numbering: trip series per company and year
+model DocumentSequence {
+  key       String   @id
+  lastValue Int      @default(0)
+  updatedAt DateTime @default(now()) @updatedAt
+
+  @@map("document_sequences")
+}
+
+/// Events saved in the same transaction as the change they announce. OutboxRelayService publishes them.
+model OutboxEvent {
+  id            String    @id @default(uuid())
+  seq           BigInt    @unique @default(autoincrement())
+  topic         String
+  key           String
+  value         Json
+  headers       Json?
+  traceId       String?
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime  @default(now())
+  publishedAt   DateTime?
+  lastErrorCode String?
+  createdAt     DateTime  @default(now())
+
+  @@index([publishedAt, nextAttemptAt])
+  @@index([topic, key, seq])
+  @@map("outbox_events")
+}

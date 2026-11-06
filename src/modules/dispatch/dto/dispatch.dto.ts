@@ -1,0 +1,191 @@
+import {
+  IsString,
+  IsNotEmpty,
+  IsOptional,
+  IsInt,
+  IsNumber,
+  IsArray,
+  ArrayMinSize,
+  ArrayMaxSize,
+  ValidateNested,
+  Min,
+  Max,
+} from 'class-validator';
+import { Type } from 'class-transformer';
+import { TripStatus } from '@prisma/client';
+import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
+import { BusinessDate, CsvIn, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
+
+export const MAX_STOPS_PER_TRIP = 40;
+
+export class ManifestStopDto {
+  @IsString()
+  @IsNotEmpty()
+  orderId: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1000)
+  priority: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(9999999999)
+  extraCharges?: number;
+}
+
+export class CreateTripDto {
+  @IsString()
+  @IsNotEmpty()
+  vehicleId: string;
+
+  @IsString()
+  @IsNotEmpty()
+  driverId: string;
+
+  @IsString()
+  @IsNotEmpty()
+  routeName: string;
+
+  // Who receives the driver's cash at trip close; omitted or null = the billing counter
+  @IsOptional()
+  @IsString()
+  collectorId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  stagingBayId?: string;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_STOPS_PER_TRIP)
+  @ValidateNested({ each: true })
+  @Type(() => ManifestStopDto)
+  stops: ManifestStopDto[];
+}
+
+const TRIP_SORT = ['createdAt', 'status'] as const;
+const STAGING_SORT = ['createdAt', 'grandTotal', 'orderNo'] as const;
+
+export class ListTripsQueryDto extends PaginationQueryDto {
+  // One or more TripStatus values, comma-separated
+  @CsvIn(Object.values(TripStatus))
+  status?: string[];
+
+  @FilterId()
+  driverId?: string;
+
+  @FilterId()
+  vehicleId?: string;
+
+  // Matches trip number or route name
+  @SearchText()
+  search?: string;
+
+  // Trip creation date, inclusive business dates
+  @BusinessDate()
+  from?: string;
+
+  @BusinessDate()
+  to?: string;
+
+  @SortBy(TRIP_SORT)
+  sortBy: (typeof TRIP_SORT)[number] = 'createdAt';
+
+  @SortOrder()
+  sortOrder: 'asc' | 'desc' = 'desc';
+}
+
+export class ListStagingQueryDto extends PaginationQueryDto {
+  // Matches order number, invoice number or customer name
+  @SearchText()
+  search?: string;
+
+  @FilterId()
+  customerId?: string;
+
+  @CsvIn(['URGENT', 'STANDARD'])
+  priority?: string[];
+
+  @CsvIn(['CASH', 'UPI', 'CREDIT'])
+  paymentMode?: string[];
+
+  @CsvIn(['INSTITUTIONAL', 'RETAIL', 'LULU'])
+  channel?: string[];
+
+  // Order creation date, inclusive business dates
+  @BusinessDate()
+  from?: string;
+
+  @BusinessDate()
+  to?: string;
+
+  // Urgent orders always come first; this orders within each priority
+  @SortBy(STAGING_SORT)
+  sortBy: (typeof STAGING_SORT)[number] = 'createdAt';
+
+  @SortOrder()
+  sortOrder: 'asc' | 'desc' = 'asc';
+}
+
+export class ResequenceStopDto {
+  @IsString()
+  @IsNotEmpty()
+  orderId: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1000)
+  priority: number;
+}
+
+export class ResequenceTripDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_STOPS_PER_TRIP)
+  @ValidateNested({ each: true })
+  @Type(() => ResequenceStopDto)
+  stops: ResequenceStopDto[];
+
+  @IsOptional()
+  @IsString()
+  reason?: string;
+}
+
+// Reasons are optional in the schema so a blank one yields 422 OVERRIDE_REASON_REQUIRED
+export class AddStopDto {
+  @IsString()
+  @IsNotEmpty()
+  orderId: string;
+
+  @IsOptional()
+  @IsString()
+  reason?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(9999999999)
+  extraCharges?: number;
+}
+
+export class RemoveStopDto {
+  @IsOptional()
+  @IsString()
+  reason?: string;
+}
+
+export class MoveStopDto {
+  @IsString()
+  @IsNotEmpty()
+  toTripId: string;
+
+  @IsOptional()
+  @IsString()
+  reason?: string;
+}
