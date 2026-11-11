@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ConflictException, UnprocessableEntityException } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, ForbiddenException, UnprocessableEntityException } from '@nestjs/common';
 import { Prisma, TripStatus, Vehicle, VehicleStatus } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { OrderReaderService, DispatchOrder } from '../../infrastructure/readers/order-reader.service';
@@ -12,6 +12,7 @@ import { InvoiceMintingService, MintedInvoice } from '../trips/invoice-minting.s
 import {
   CreateTripDto,
   ListTripsQueryDto,
+  OverrideOptionsQueryDto,
   ListStagingQueryDto,
   ResequenceTripDto,
   AddStopDto,
@@ -26,12 +27,16 @@ import {
   ERROR_CODES,
   KAFKA_EVENTS,
   PRE_RELEASE_STATUSES,
-  ROLE_BILLING,
-  ROLE_MANAGEMENT,
+  COLLECTOR_PERMISSION,
+  COUNTER_PERMISSION,
 } from '../../common/constants/business.constants';
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import { toNumber } from '../../common/utils/money.util';
+import { keysetList } from '../../common/dto/cursor-query.dto';
 import { dateRange, orderByStable, searchAcross } from '../../common/dto/list-query';
+
+// Vehicles, open trips and vehicles in transit offered by the assign dialog
+const FLEET_LIMIT = 500;
 
 export interface Actor {
   id: string;
@@ -40,6 +45,9 @@ export interface Actor {
 
 /** The permission that does a driver's work. A driver holds it by name: the supervisor's wildcard does not make one. */
 const isDriver = (p: StaffMember) => p.isActive && p.permissions.includes(PERMISSIONS.DRIVER_RUN_VIEW);
+const holdsOrWildcard = (p: StaffMember, code: string) => p.permissions.includes(code) || p.permissions.includes('*') || p.permissions.includes('*.*');
+/** May collect a driver's cash: holds the permission (the supervisor's wildcard counts) and is not the counter itself. */
+const isCollector = (p: StaffMember) => p.isActive && holdsOrWildcard(p, COLLECTOR_PERMISSION) && !p.permissions.includes(COUNTER_PERMISSION);
 
 @Injectable()
 export class DispatchService {
@@ -75,23 +83,27 @@ export class DispatchService {
   async listTrips(companyId: string, query: ListTripsQueryDto) {
     const where = this.tripWhere(companyId, query);
 
-    const [trips, total] = await Promise.all([
+    // Keyset beside page (AGENT.md §3.3) on (createdAt, id), index [companyId, createdAt desc, id desc]; the status
+    // sort pages by number only
+    const ks = keysetList(query, query.sortBy, query.sortOrder, query.sortBy === 'createdAt' ? 'date' : null);
+    const [found, total] = await Promise.all([
       this.prisma.deliveryTrip.findMany({
-        where,
+        where: { AND: [where, ks.where] },
         include: { vehicle: true, _count: { select: { stops: true } } },
-        skip: query.skip,
-        take: query.limit,
-        orderBy: orderByStable(query.sortBy, query.sortOrder),
+        skip: ks.skip,
+        take: ks.take,
+        orderBy: query.sortBy === 'createdAt' ? ks.orderBy : orderByStable(query.sortBy, query.sortOrder),
       }),
-      this.prisma.deliveryTrip.count({ where }),
+      ks.byCursor ? null : this.prisma.deliveryTrip.count({ where }),
     ]);
+    const trips = ks.pageRows(found);
     const names = await this.staff.namesOf(trips.flatMap((t) => [t.driverId, t.collectorId]));
     const items = trips.map((t) => ({
       ...this.core.toTripSummary(t),
       driverName: names.get(t.driverId) ?? null,
       collectorName: t.collectorId ? (names.get(t.collectorId) ?? null) : null,
     }));
-    return buildPaginatedResponse(items, total, query.page, query.limit);
+    return ks.respond(found, items, total);
   }
 
   async getTrip(id: string, companyId: string) {
@@ -115,10 +127,21 @@ export class DispatchService {
   /** What the assign dialog offers: vehicles, drivers with any open trip, and who can collect a trip's cash. */
   async fleet() {
     const [vehicles, staff, activeTrips, transfers] = await Promise.all([
-      this.prisma.vehicle.findMany({ include: { currentYard: true }, orderBy: [{ regNumber: 'asc' }, { id: 'asc' }], take: 500 }),
+      this.prisma.vehicle.findMany({ include: { currentYard: true }, orderBy: [{ regNumber: 'asc' }, { id: 'asc' }], take: FLEET_LIMIT }),
       this.staff.activeStaff(),
-      this.prisma.deliveryTrip.findMany({ where: { status: { in: ACTIVE_TRIP_STATUSES } }, select: { id: true, tripNumber: true, status: true, vehicleId: true, driverId: true } }),
-      this.prisma.vehicleTransfer.findMany({ where: { status: 'IN_TRANSIT' }, select: { id: true, challanNo: true, vehicleId: true } }),
+      // Open trips and vehicles in transit: bounded by the fleet, capped as the vehicles are
+      this.prisma.deliveryTrip.findMany({
+        where: { status: { in: ACTIVE_TRIP_STATUSES } },
+        select: { id: true, tripNumber: true, status: true, vehicleId: true, driverId: true },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: FLEET_LIMIT,
+      }),
+      this.prisma.vehicleTransfer.findMany({
+        where: { status: 'IN_TRANSIT' },
+        select: { id: true, challanNo: true, vehicleId: true },
+        orderBy: [{ dispatchedAt: 'desc' }, { id: 'desc' }],
+        take: FLEET_LIMIT,
+      }),
     ]);
     const tripSummary = (t: (typeof activeTrips)[number] | undefined) => (t ? { tripId: t.id, tripNumber: t.tripNumber, status: t.status } : null);
     return {
@@ -138,8 +161,10 @@ export class DispatchService {
         };
       }),
       drivers: staff.filter(isDriver).map((d) => ({ id: d.id, name: d.name, activeTrip: tripSummary(activeTrips.find((t) => t.driverId === d.id)) })),
-      // Any staff but billing, who is the counter (no collector means that), and the MD
-      collectors: staff.filter((p) => !p.roleCodes.includes(ROLE_BILLING) && !p.roleCodes.includes(ROLE_MANAGEMENT)).map((p) => ({ id: p.id, name: p.name })),
+      // Whoever may collect (dispatch:trip_cash_collect, or the wildcard), but not the billing counter itself, which is
+      // "no collector". Permissions only, never role names. The fleet serves both books, so each carries its books and
+      // creating a trip checks the trip's one
+      collectors: staff.filter(isCollector).map((p) => ({ id: p.id, name: p.name, companies: p.companies })),
     };
   }
 
@@ -166,7 +191,7 @@ export class DispatchService {
     if (!driver || !isDriver(driver)) {
       throw new NotFoundException({ error: ERROR_CODES.DRIVER_NOT_FOUND, message: `Driver ${dto.driverId} does not exist` });
     }
-    this.assertCollector(collectorId, collectorId ? people.get(collectorId) : undefined, driver);
+    this.assertCollector(collectorId, collectorId ? people.get(collectorId) : undefined, driver, companyId);
     if (dto.stagingBayId) {
       const bay = await this.prisma.yard.findFirst({ where: { id: dto.stagingBayId, kind: 'STAGING_BAY', active: true } });
       if (!bay) throw new NotFoundException({ error: ERROR_CODES.YARD_NOT_FOUND, message: `Staging bay ${dto.stagingBayId} does not exist` });
@@ -237,7 +262,7 @@ export class DispatchService {
   }
 
   /** C2: the collector receives the driver's cash and hands it to billing; billing itself is the counter (no collector). */
-  private assertCollector(collectorId: string | null, collector: StaffMember | undefined, driver: StaffMember) {
+  private assertCollector(collectorId: string | null, collector: StaffMember | undefined, driver: StaffMember, companyId: string) {
     if (!collectorId) return;
     if (!collector || !collector.isActive) {
       throw new NotFoundException({ error: ERROR_CODES.COLLECTOR_NOT_FOUND, message: `Collector ${collectorId} does not exist` });
@@ -245,11 +270,13 @@ export class DispatchService {
     if (collector.id === driver.id) {
       throw new UnprocessableEntityException({ error: ERROR_CODES.COLLECTOR_IS_DRIVER, message: 'The driver cannot collect their own cash; choose someone else or the billing counter.' });
     }
-    if (collector.roleCodes.includes(ROLE_MANAGEMENT)) {
-      throw new UnprocessableEntityException({ error: ERROR_CODES.COLLECTOR_MD, message: 'The MD does not collect driver cash; choose a staff member or the billing counter.' });
-    }
-    if (collector.roleCodes.includes(ROLE_BILLING)) {
+    // The counter first: its own cash is "Billing counter", whatever else the person may do
+    if (collector.permissions.includes(COUNTER_PERMISSION)) {
       throw new UnprocessableEntityException({ error: ERROR_CODES.COLLECTOR_IS_BILLING, message: `${shortName(collector.name)} is billing: choose "Billing counter" for cash that comes straight to the counter.` });
+    }
+    // And works in this trip's book: someone without it could be named but could not hand the cash in there
+    if (!holdsOrWildcard(collector, COLLECTOR_PERMISSION) || !collector.companies.includes(companyId)) {
+      throw new UnprocessableEntityException({ error: ERROR_CODES.COLLECTOR_NOT_ALLOWED, message: `${shortName(collector.name)} may not collect driver cash in this book; choose someone who may, or the billing counter.` });
     }
   }
 
@@ -389,9 +416,16 @@ export class DispatchService {
     });
   }
 
-  async resequence(actor: Actor, tripId: string, companyId: string, dto: ResequenceTripDto) {
+  /**
+   * Re-sequences the stops. Billing may do it while the trip is still at the godown; once it is on the road only the supervisor
+   * changes it, as the demo's overrides (overrides.ts requireSupervisor). canOverride: the caller holds dispatch:trip_override.
+   */
+  async resequence(actor: Actor, tripId: string, companyId: string, dto: ResequenceTripDto, canOverride: boolean) {
     const trip = await this.core.findCompanyTripOrThrow(tripId, companyId);
     this.core.assertTripStatus(trip, ACTIVE_TRIP_STATUSES);
+    if (trip.status === TripStatus.OUT_FOR_DELIVERY && !canOverride) {
+      throw new ForbiddenException({ error: ERROR_CODES.SUPERVISOR_ONLY, message: 'Only the supervisor can change a trip that is on the road.' });
+    }
     this.assertUniqueStops(dto.stops.map((s) => s.orderId));
     this.assertUniquePriorities(dto.stops.map((s) => s.priority));
 
@@ -425,7 +459,7 @@ export class DispatchService {
   // ---------------------------------------------------------------------------
 
   /** What the override dialogs offer: orders that can be added, and open trips a stop can move to. */
-  async overrideOptions(companyId: string, query: ListTripsQueryDto) {
+  async overrideOptions(companyId: string, query: OverrideOptionsQueryDto) {
     const where: Prisma.DeliveryTripWhereInput = { ...this.tripWhere(companyId, query), status: { in: ACTIVE_TRIP_STATUSES } };
     const [trips, total, addable] = await Promise.all([
       this.prisma.deliveryTrip.findMany({
@@ -711,12 +745,12 @@ export class DispatchService {
 
   // ---------------------------------------------------------------------------
 
-  private tripWhere(companyId: string, query: ListTripsQueryDto): Prisma.DeliveryTripWhereInput {
+  private tripWhere(companyId: string, query: ListTripsQueryDto | OverrideOptionsQueryDto): Prisma.DeliveryTripWhereInput {
     const createdAt = dateRange(query.from, query.to);
     const or = searchAcross(query.search, ['tripNumber', 'routeName']);
     return {
       companyId,
-      ...(query.status?.length ? { status: { in: query.status as TripStatus[] } } : {}),
+      ...('status' in query && query.status?.length ? { status: { in: query.status as TripStatus[] } } : {}),
       ...(query.driverId ? { driverId: query.driverId } : {}),
       ...(query.vehicleId ? { vehicleId: query.vehicleId } : {}),
       ...(createdAt ? { createdAt } : {}),

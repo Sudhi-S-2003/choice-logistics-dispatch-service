@@ -14,7 +14,9 @@ export function createReadPool(logger: Logger, connectionString: string | undefi
     max,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 3_000,
-    statement_timeout: 2_000,
+    // 2 s: the reader role's own default, set by its owner (contract-views.sql). PgBouncer passes no startup setting,
+    // so the limit lives in PostgreSQL. This is only the client's own wait, a little longer
+    query_timeout: 3_000,
     application_name: appName,
   });
   pool.on('error', (err) => logger.error(`Read pool error: ${err.message}`));

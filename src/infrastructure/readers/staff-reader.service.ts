@@ -7,8 +7,10 @@ export interface StaffMember {
   id: string;
   name: string;
   isActive: boolean;
-  roleCodes: string[];
+  /** What the person's roles grant, together. Rules read these; a role's name is only a label and is not read here */
   permissions: string[];
+  /** The books the person may work in */
+  companies: string[];
 }
 
 export interface OpenHandover {
@@ -23,14 +25,14 @@ export interface OpenHandover {
 /** "Suresh Kumar (Driver)" reads "Suresh Kumar" in a sentence. */
 export const shortName = (name: string) => name.split(' (')[0];
 
-const COLUMNS = 'user_id, name, is_active, role_codes, permissions';
+const COLUMNS = 'user_id, name, is_active, permissions, companies';
 
 const toMember = (r: any): StaffMember => ({
   id: r.user_id,
   name: r.name,
   isActive: !!r.is_active,
-  roleCodes: r.role_codes ?? [],
   permissions: r.permissions ?? [],
+  companies: r.companies ?? [],
 });
 
 /**

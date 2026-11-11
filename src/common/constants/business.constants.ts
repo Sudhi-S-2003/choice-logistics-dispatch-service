@@ -36,9 +36,13 @@ export const NOT_LOADABLE_ORDER_STATUSES = ['DRAFT', 'PENDING_INVENTORY', 'RECHE
 
 export const COLLECTION_MODES = ['CASH', 'UPI', 'CHEQUE'];
 
-// Role codes a rule names because no permission can say it: who may not collect a driver's cash
-export const ROLE_MANAGEMENT = 'MANAGEMENT';
-export const ROLE_BILLING = 'BILLING';
+/**
+ * Who may collect a driver's cash at the trip's return, and who is the billing counter itself, by permission. The demo
+ * named roles (anyone but Billing and the MD); here a role is only a label for permissions, so a supervisor can grant
+ * collecting to any role, and no rule reads a role's name.
+ */
+export const COLLECTOR_PERMISSION = 'dispatch:trip_cash_collect';
+export const COUNTER_PERMISSION = 'cash_desk:close';
 
 // e-Way Bill Part B reason code for a change of vehicle that is neither a breakdown nor transhipment
 export const EWB_PART_B_REASON_OTHER = '3';
@@ -93,6 +97,7 @@ export const KAFKA_EVENTS = {
 export const ERROR_CODES = {
   TRIP_NOT_FOUND: 'TRIP_NOT_FOUND',
   TRIP_INVALID_STATE: 'TRIP_INVALID_STATE',
+  REQUEST_ID_REUSED: 'REQUEST_ID_REUSED',
   GATE_ROLE_REQUIRED: 'GATE_ROLE_REQUIRED',
   LOAD_CHECK_CLAIMED: 'LOAD_CHECK_CLAIMED',
   DUTY_HOLDER_CHANGED: 'DUTY_HOLDER_CHANGED',
@@ -128,12 +133,14 @@ export const ERROR_CODES = {
   DRIVER_NOT_FOUND: 'DRIVER_NOT_FOUND',
   COLLECTOR_NOT_FOUND: 'COLLECTOR_NOT_FOUND',
   COLLECTOR_IS_DRIVER: 'COLLECTOR_IS_DRIVER',
-  COLLECTOR_MD: 'COLLECTOR_MD',
+  // Was COLLECTOR_MD: the rule now asks the collector's permissions, not whether they are the MD
+  COLLECTOR_NOT_ALLOWED: 'COLLECTOR_NOT_ALLOWED',
   COLLECTOR_IS_BILLING: 'COLLECTOR_IS_BILLING',
   DUPLICATE_PRIORITY: 'DUPLICATE_PRIORITY',
   TRIP_EMPTY: 'TRIP_EMPTY',
   NOT_RELEASED: 'NOT_RELEASED',
   NOT_ON_ROAD: 'NOT_ON_ROAD',
+  SUPERVISOR_ONLY: 'SUPERVISOR_ONLY',
   ALREADY_DELIVERED: 'ALREADY_DELIVERED',
   NOT_ON_TRIP: 'NOT_ON_TRIP',
   SAME_TRIP: 'SAME_TRIP',

@@ -73,7 +73,7 @@ async function main() {
               customerName: 'Hotel Royal Suites',
               customerPhone: '+91 98470 22334',
               customerAddress: 'MG Road, Statue Junction, Statue, 695001',
-              customerGstin: '32AABCR1234F1Z5',
+              customerGstin: '32AABCR1234F1Z1',
               customerStateCode: '32',
               distanceKm: 6,
               paymentMode: 'CREDIT',

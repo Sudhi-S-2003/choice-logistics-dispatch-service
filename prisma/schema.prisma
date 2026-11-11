@@ -1,6 +1,9 @@
 datasource db {
   provider   = "postgresql"
+  // Through PgBouncer (transaction mode) at run time. The CLI (migrate deploy, db execute) needs one whole session,
+  // so it uses the direct address
   url        = env("LOGISTICS_DATABASE_URL")
+  directUrl  = env("LOGISTICS_DATABASE_DIRECT_URL")
   extensions = [pg_trgm]
 }
 
@@ -56,19 +59,19 @@ enum OverrideAction {
 }
 
 model Vehicle {
-  id              String           @id @default(uuid())
-  regNumber       String           @unique
+  id              String            @id @default(uuid(7))
+  regNumber       String            @unique
   model           String
-  payloadCapacity Decimal          @db.Decimal(10, 2) // Kg
-  currentOdometer Decimal          @db.Decimal(10, 2)
-  status          VehicleStatus    @default(AVAILABLE)
+  payloadCapacity Decimal           @db.Decimal(10, 2) // Kg
+  currentOdometer Decimal           @db.Decimal(10, 2)
+  status          VehicleStatus     @default(AVAILABLE)
   currentYardId   String?
-  currentYard     Yard?            @relation("VehicleCurrentYard", fields: [currentYardId], references: [id])
+  currentYard     Yard?             @relation("VehicleCurrentYard", fields: [currentYardId], references: [id])
   trips           DeliveryTrip[]
   history         VehicleHistory[]
   transfers       VehicleTransfer[]
-  createdAt       DateTime         @default(now())
-  updatedAt       DateTime         @default(now()) @updatedAt
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @default(now()) @updatedAt
 
   @@index([status, regNumber])
   @@index([currentYardId])
@@ -77,7 +80,7 @@ model Vehicle {
 
 // Parking yards (Chackai Yard, Pettah Depot) and loading staging bays at the gate
 model Yard {
-  id            String           @id @default(uuid())
+  id            String           @id @default(uuid(7))
   name          String
   kind          YardKind         @default(PARKING)
   active        Boolean          @default(true)
@@ -95,7 +98,7 @@ model Yard {
 }
 
 model DeliveryTrip {
-  id              String            @id @default(uuid())
+  id              String            @id @default(uuid(7))
   tripNumber      String            @unique
   companyId       String            @default("CTL") // CTL | FS: a trip carries one company's invoices
   vehicleId       String
@@ -136,11 +139,13 @@ model DeliveryTrip {
   updatedAt       DateTime          @updatedAt
 
   @@index([companyId, status, createdAt(sort: Desc)])
-  @@index([companyId, createdAt(sort: Desc)])
+  @@index([companyId, createdAt(sort: Desc), id(sort: Desc)]) // keyset list
   @@index([companyId, driverId, status])
+  @@index([driverId, createdAt(sort: Desc)]) // The driver's own trips, newest first, in either book
   @@index([companyId, closedAt(sort: Desc)]) // Dashboard: trips closed in a period
   @@index([driverId, status]) // A driver is busy in either book
   @@index([vehicleId, status])
+  @@index([vehicleId, startedAt(sort: Desc)]) // A vehicle's journeys, newest first (vehicle locations)
   @@index([stagingBayId, status])
   @@index([tripNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "delivery_trips_trip_number_trgm")
   @@index([routeName(ops: raw("gin_trgm_ops"))], type: Gin, map: "delivery_trips_route_name_trgm")
@@ -148,7 +153,7 @@ model DeliveryTrip {
 }
 
 model TripStop {
-  id                String           @id @default(uuid())
+  id                String           @id @default(uuid(7))
   tripId            String
   trip              DeliveryTrip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
   orderId           String
@@ -190,7 +195,7 @@ model TripStop {
 
 // Security gate checklist: one row per order line loaded on the truck
 model TripStopLine {
-  id          String    @id @default(uuid())
+  id          String    @id @default(uuid(7))
   stopId      String
   stop        TripStop  @relation(fields: [stopId], references: [id], onDelete: Cascade)
   orderLineId String
@@ -212,26 +217,28 @@ model TripStopLine {
 }
 
 model ProofOfDelivery {
-  id            String               @id @default(uuid())
-  stopId        String               @unique
-  stop          TripStop             @relation(fields: [stopId], references: [id], onDelete: Cascade)
-  tripId        String
-  orderId       String
-  driverId      String
-  receiverName  String
-  podPhotoUrl   String
+  id              String               @id @default(uuid(7))
+  stopId          String               @unique
+  stop            TripStop             @relation(fields: [stopId], references: [id], onDelete: Cascade)
+  tripId          String
+  orderId         String
+  driverId        String
+  receiverName    String
+  podPhotoUrl     String
   // What the phone reported, when it could: a delivery never waits for GPS. Lat and lng are filled when it reads as "lat,lng"
-  geo           String?
-  geoLat        Decimal?             @db.Decimal(9, 6)
-  geoLng        Decimal?             @db.Decimal(9, 6)
-  notes         String?
-  collections   DeliveryCollection[]
-  deliveredAt   DateTime             @default(now())
+  geo             String?
+  geoLat          Decimal?             @db.Decimal(9, 6)
+  geoLng          Decimal?             @db.Decimal(9, 6)
+  notes           String?
+  collections     DeliveryCollection[]
+  deliveredAt     DateTime             @default(now())
   // Set once by choice.scan.pod_verified: the signed POD document was checked in document-scan-service
-  podVerifiedAt DateTime?
-  podVerifiedBy String?
-  podDocumentId String?
+  podVerifiedAt   DateTime?
+  podVerifiedBy   String?
+  podDocumentId   String?
+  sourceRequestId String? // The phone's id for this delivery: a retry returns this POD's success
 
+  @@unique([driverId, sourceRequestId])
   @@index([tripId])
   @@index([orderId])
   @@map("proofs_of_delivery")
@@ -239,7 +246,7 @@ model ProofOfDelivery {
 
 // On-road COD collections; cheques need number, bank, date and a photo
 model DeliveryCollection {
-  id         String          @id @default(uuid())
+  id         String          @id @default(uuid(7))
   podId      String
   pod        ProofOfDelivery @relation(fields: [podId], references: [id], onDelete: Cascade)
   tripId     String
@@ -256,7 +263,7 @@ model DeliveryCollection {
 }
 
 model VehicleHistory {
-  id         String           @id @default(uuid())
+  id         String           @id @default(uuid(7))
   vehicleId  String
   vehicle    Vehicle          @relation(fields: [vehicleId], references: [id])
   eventType  VehicleEventType
@@ -280,7 +287,7 @@ model VehicleHistory {
 
 // Append-only audit of supervisor on-road overrides
 model TripOverrideLog {
-  id       String         @id @default(uuid())
+  id       String         @id @default(uuid(7))
   tripId   String
   trip     DeliveryTrip   @relation(fields: [tripId], references: [id])
   orderId  String?
@@ -297,7 +304,7 @@ model TripOverrideLog {
 // What happened on trips, stops, yards and vehicles, in the words the activity log shows. Append-only. Read through
 // v_trip_audit. companyId is null for yards and vehicles, which both books share.
 model TripAuditLog {
-  id         String   @id @default(uuid())
+  id         String   @id @default(uuid(7))
   companyId  String?
   action     String
   detail     String
@@ -311,6 +318,8 @@ model TripAuditLog {
   at         DateTime @default(now())
 
   @@index([companyId, at(sort: Desc)])
+  // The activity feed polls every company by time: (at, entry_key) > ($1, $2) ORDER BY at, entry_key
+  @@index([at, id])
   @@index([tripId, at])
   @@index([orderId, at])
   @@index([action, at(sort: Desc)])
@@ -353,7 +362,7 @@ model DocumentSequence {
 
 /// Events saved in the same transaction as the change they announce. OutboxRelayService publishes them.
 model OutboxEvent {
-  id            String    @id @default(uuid())
+  id            String    @id @default(uuid(7))
   seq           BigInt    @unique @default(autoincrement())
   topic         String
   key           String

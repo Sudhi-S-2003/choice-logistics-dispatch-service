@@ -7,8 +7,8 @@ import {
   IsArray,
   ArrayMaxSize,
   ValidateNested,
-  Matches,
   MaxLength,
+  Matches,
   Min,
   Max,
 } from 'class-validator';
@@ -16,7 +16,7 @@ import { Type } from 'class-transformer';
 import { TripStatus } from '@prisma/client';
 import { COLLECTION_MODES } from '../../../common/constants/business.constants';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
-import { CsvIn } from '../../../common/dto/list-query';
+import { BusinessDate, CsvIn, SAFE_ID } from '../../../common/dto/list-query';
 
 export class MyTripsQueryDto extends PaginationQueryDto {
   // Defaults to everything but cancelled trips, newest first
@@ -55,8 +55,7 @@ export class CollectionDto {
   @IsString()
   bankName?: string;
 
-  @IsOptional()
-  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'chequeDate must be a YYYY-MM-DD date' })
+  @BusinessDate()
   chequeDate?: string;
 
   // Mandatory for cheques: base64 data URL from the camera or an uploaded image URL
@@ -91,6 +90,13 @@ export class DeliverOrderDto {
   @ValidateNested({ each: true })
   @Type(() => CollectionDto)
   collection: CollectionDto[] = [];
+
+  // The phone's id for this delivery: a retry after a lost reply returns the first success instead of 409 already DELIVERED
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  @Matches(SAFE_ID, { message: 'sourceRequestId contains invalid characters' })
+  sourceRequestId?: string;
 }
 
 export class CompleteTripDto {

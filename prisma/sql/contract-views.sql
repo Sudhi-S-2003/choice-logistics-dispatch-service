@@ -56,7 +56,8 @@ SELECT
   t."driverId"    AS driver_id,
   t."securityId"  AS security_id,
   t."closedAt"    AS closed_at,
-  t."vehicleId"   AS vehicle_id
+  t."vehicleId"   AS vehicle_id,
+  t."collectorId" AS collector_id
 FROM delivery_trips t
 JOIN vehicles v ON v.id = t."vehicleId";
 
@@ -103,6 +104,12 @@ BEGIN
   END IF;
 END
 $$;
+
+-- Its own limits, whoever connects and by which path. Consumers reach PostgreSQL through PgBouncer in transaction
+-- mode, which passes no startup setting, so a reader cannot set statement_timeout when it connects. A consumer that
+-- needs longer sets its own limit inside a short transaction (set_config(..., true)); none can stay idle in one for long
+ALTER ROLE choice_logistics_reader SET statement_timeout = '2s';
+ALTER ROLE choice_logistics_reader SET idle_in_transaction_session_timeout = '60s';
 
 GRANT CONNECT ON DATABASE choice_logistics_db TO choice_logistics_reader;
 GRANT USAGE ON SCHEMA public TO choice_logistics_reader;
@@ -178,7 +185,8 @@ SELECT
   jsonb_strip_nulls(jsonb_build_object(
     'tripId', a."tripId", 'tripNumber', t."tripNumber", 'fromTripId', a."fromTripId", 'fromTripNumber', ft."tripNumber",
     'vehicleId', COALESCE(a."vehicleId", t."vehicleId"), 'vehicleReg', v."regNumber", 'yardId', a."yardId", 'transferId', a."transferId"
-  )) AS refs
+  )) AS refs,
+  a.id             AS entry_id
 FROM trip_audit_logs a
 LEFT JOIN delivery_trips t ON t.id = a."tripId"
 LEFT JOIN delivery_trips ft ON ft.id = a."fromTripId"

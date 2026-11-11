@@ -193,9 +193,44 @@ export class DriverService {
 
   /**
    * POD: mandatory photo and receiver; the geotag goes along when the phone has one. COD collections must equal the
-   * amount due, and a stop with nothing due collects nothing.
+   * amount due, and a stop with nothing due collects nothing. Idempotent on sourceRequestId per driver: a retry after a lost
+   * reply returns the first success, not 409 already DELIVERED.
    */
   async deliver(user: RequestUser, orderId: string, dto: DeliverOrderDto) {
+    if (dto.sourceRequestId) {
+      const repeat = await this.deliveredBefore(user, orderId, dto.sourceRequestId);
+      if (repeat) return repeat;
+    }
+    try {
+      return await this.deliverOnce(user, orderId, dto);
+    } catch (err) {
+      // The same delivery raced on another connection: the stop flip or the unique key refused it, and the winner's POD is the answer
+      if (dto.sourceRequestId && (err instanceof ConflictException || (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002'))) {
+        const winner = await this.deliveredBefore(user, orderId, dto.sourceRequestId);
+        if (winner) return winner;
+      }
+      throw err;
+    }
+  }
+
+  /** The success this driver already got for this request, or null. The same key on another order is refused. */
+  private async deliveredBefore(user: RequestUser, orderId: string, sourceRequestId: string) {
+    const pod = await this.prisma.proofOfDelivery.findUnique({
+      where: { driverId_sourceRequestId: { driverId: user.id, sourceRequestId } },
+      include: { collections: { select: { amount: true } } },
+    });
+    if (!pod) return null;
+    if (pod.orderId !== orderId) {
+      throw new ConflictException({ error: ERROR_CODES.REQUEST_ID_REUSED, message: 'This request id was already used for another delivery.' });
+    }
+    return this.deliveredResult(orderId, pod.deliveredAt, user.id, pod.collections.reduce((acc, c) => acc.plus(c.amount), ZERO));
+  }
+
+  private deliveredResult(orderId: string, deliveredAt: Date, driverId: string, collected: Prisma.Decimal) {
+    return { orderId, status: 'DELIVERED', deliveredAt: deliveredAt.toISOString(), deliveredByDriverId: driverId, collected: toNumber(collected) };
+  }
+
+  private async deliverOnce(user: RequestUser, orderId: string, dto: DeliverOrderDto) {
     const stop = await this.core.findLiveStop(orderId);
     if (!stop) {
       // The supervisor may have taken the stop off the trip meanwhile: a delivery syncing late from a phone that was offline
@@ -270,6 +305,7 @@ export class DriverService {
           ...parseGeo(geo),
           notes,
           deliveredAt,
+          sourceRequestId: dto.sourceRequestId ?? null,
           collections: {
             create: stored.map((c) => ({
               tripId: stop.tripId,
@@ -315,7 +351,7 @@ export class DriverService {
       });
     });
 
-    return { orderId, status: 'DELIVERED', deliveredAt: deliveredAt.toISOString(), deliveredByDriverId: user.id, collected: toNumber(collected) };
+    return this.deliveredResult(orderId, deliveredAt, user.id, collected);
   }
 
   async completeTrip(user: RequestUser, tripId: string, dto: CompleteTripDto) {

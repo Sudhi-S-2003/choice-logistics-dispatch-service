@@ -179,13 +179,12 @@ export class SecurityService {
         : { loaded: false, loadedBy: null, loadedAt: null },
     });
 
-    const lines = await this.prisma.tripStopLine.findMany({ where: { stopId: stop.id }, select: { loaded: true } });
-    return {
-      orderId,
-      tripId: stop.tripId,
-      linesLoaded: lines.filter((l) => l.loaded).length,
-      linesTotal: lines.length,
-    };
+    // Two counts, not the stop's lines
+    const [linesLoaded, linesTotal] = await Promise.all([
+      this.prisma.tripStopLine.count({ where: { stopId: stop.id, loaded: true } }),
+      this.prisma.tripStopLine.count({ where: { stopId: stop.id } }),
+    ]);
+    return { orderId, tripId: stop.tripId, linesLoaded, linesTotal };
   }
 
   /**

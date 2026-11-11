@@ -14,6 +14,7 @@ import {
 import { Type } from 'class-transformer';
 import { TripStatus } from '@prisma/client';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
+import { CursorPaginationQueryDto } from '../../../common/dto/cursor-query.dto';
 import { BusinessDate, CsvIn, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
 
 export const MAX_STOPS_PER_TRIP = 40;
@@ -70,7 +71,7 @@ export class CreateTripDto {
 const TRIP_SORT = ['createdAt', 'status'] as const;
 const STAGING_SORT = ['createdAt', 'grandTotal', 'orderNo'] as const;
 
-export class ListTripsQueryDto extends PaginationQueryDto {
+export class ListTripsQueryDto extends CursorPaginationQueryDto {
   // One or more TripStatus values, comma-separated
   @CsvIn(Object.values(TripStatus))
   status?: string[];
@@ -97,6 +98,26 @@ export class ListTripsQueryDto extends PaginationQueryDto {
 
   @SortOrder()
   sortOrder: 'asc' | 'desc' = 'desc';
+}
+
+/** The override dialogs always list open trips, newest first, so status and sort are refused rather than ignored. */
+export class OverrideOptionsQueryDto extends PaginationQueryDto {
+  @FilterId()
+  driverId?: string;
+
+  @FilterId()
+  vehicleId?: string;
+
+  // Matches trip number or route name
+  @SearchText()
+  search?: string;
+
+  // Trip creation date, inclusive business dates
+  @BusinessDate()
+  from?: string;
+
+  @BusinessDate()
+  to?: string;
 }
 
 export class ListStagingQueryDto extends PaginationQueryDto {

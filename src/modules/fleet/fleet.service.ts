@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ConflictException, UnprocessableEntityException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, ConflictException, UnprocessableEntityException } from '@nestjs/common';
 import { Prisma, TripStatus, VehicleEventType, VehicleStatus } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
@@ -7,11 +7,16 @@ import { ListVehiclesQueryDto, ListYardsQueryDto, VehicleHistoryQueryDto, Create
 import { dateRange, orderByStable, searchAcross } from '../../common/dto/list-query';
 import { Actor } from '../dispatch/dispatch.service';
 import { buildPaginatedResponse, PaginationQueryDto } from '../../common/dto/pagination.dto';
+import { cursorPage, decodeCursor } from '../../common/dto/cursor';
+import { CursorPaginationQueryDto } from '../../common/dto/cursor-query.dto';
 import { ACTIVE_TRIP_STATUSES, ERROR_CODES, VEHICLE_STATE_LABEL, VehicleState } from '../../common/constants/business.constants';
 import { toNumber } from '../../common/utils/money.util';
 
 const NO_YARD = 'No yard recorded';
 const BOARD_LIMIT = 500;
+const MAX_YARDS = 500; // Yards and staging bays: a short master, read whole for names
+// The locations list's keyset sort: at, then source and id (the cursor's id is <source>:<id>)
+const LOCATION_SORT = 'at';
 
 const TRIP_STATE: Partial<Record<TripStatus, VehicleState>> = { LOADING: 'LOADING', LOAD_CHECKED: 'LOAD_CHECKED', STAGED: 'RELEASED', OUT_FOR_DELIVERY: 'ON_ROAD' };
 
@@ -228,23 +233,64 @@ export class FleetService {
 
   /**
    * Every journey and correction of a vehicle, newest first: who, taken from where, parked where, and whether the yard
-   * differed from the record. Each source is read only as far as the page reaches, then merged.
+   * differed from the record. One UNION ALL of the three sources ordered by at DESC, source DESC, id DESC, paged by
+   * LIMIT/OFFSET or by keyset on (at, source, id) (AGENT.md §3.3); the cursor's id carries "<source>:<id>". Each branch
+   * reads its own index ([vehicleId, startedAt desc], [vehicleId, dispatchedAt desc], [vehicleId, eventType, at desc]) only
+   * as far as the page reaches. The page's rows are then read by id.
    */
-  async vehicleLocations(vehicleId: string, query: PaginationQueryDto) {
+  async vehicleLocations(vehicleId: string, query: CursorPaginationQueryDto) {
     const vehicle = await this.prisma.vehicle.findUnique({ where: { id: vehicleId }, include: this.vehicleInclude() });
     if (!vehicle) throw new NotFoundException({ error: ERROR_CODES.VEHICLE_NOT_FOUND, message: `Vehicle ${vehicleId} does not exist` });
-    const reach = query.skip + query.limit;
+    const position = query.cursor ? decodeCursor(query.cursor, LOCATION_SORT, 'desc') : null;
+    let after: { at: Date; source: string; id: string } | null = null;
+    if (position) {
+      const sep = position.id.indexOf(':');
+      const at = new Date(String(position.value));
+      if (sep < 1 || Number.isNaN(at.getTime())) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
+      after = { at, source: position.id.slice(0, sep), id: position.id.slice(sep + 1) };
+    }
+    const reach = (after ? 0 : query.skip) + query.limit + 1;
+    // Timestamps are timestamp(3) holding UTC: the ISO text cast to timestamp compares as stored
+    const afterAt = after?.at.toISOString() ?? null;
+    // Each branch: its rows past the position (source is constant within a branch), newest first, up to the reach
+    const branch = (source: string, table: Prisma.Sql, atCol: Prisma.Sql, where: Prisma.Sql) => Prisma.sql`
+      (SELECT ${source}::text AS source, x.id, x.${atCol} AS at FROM ${table} x
+        WHERE x."vehicleId" = ${vehicleId} AND ${where}
+        ${after ? Prisma.sql`AND x.${atCol} <= ${afterAt}::timestamp AND (x.${atCol}, ${source}::text, x.id) < (${afterAt}::timestamp, ${after.source}::text, ${after.id}::text)` : Prisma.empty}
+        ORDER BY x.${atCol} DESC, x.id DESC LIMIT ${reach})`;
+    const keys = await this.prisma.$queryRaw<{ source: 'TRIP' | 'TRANSFER' | 'CORRECTION'; id: string; at: Date }[]>`
+      SELECT source, id, at FROM (
+        ${branch('TRIP', Prisma.sql`delivery_trips`, Prisma.sql`"startedAt"`, Prisma.sql`x."startedAt" IS NOT NULL`)}
+        UNION ALL
+        ${branch('TRANSFER', Prisma.sql`vehicle_transfers`, Prisma.sql`"dispatchedAt"`, Prisma.sql`TRUE`)}
+        UNION ALL
+        ${branch('CORRECTION', Prisma.sql`vehicle_history`, Prisma.sql`at`, Prisma.sql`x."eventType" = 'RELOCATED'`)}
+      ) u
+      ORDER BY at DESC, source DESC, id DESC
+      LIMIT ${query.limit + 1} OFFSET ${after ? 0 : query.skip}`;
+    const page = cursorPage(
+      keys.map((k) => ({ ...k, id: `${k.source}:${k.id}`, rowId: k.id })),
+      query.limit,
+      LOCATION_SORT,
+      'desc',
+      (k) => k.at.toISOString(),
+    );
+    const idsOf = (source: string) => page.items.filter((k) => k.source === source).map((k) => k.rowId);
     const tripWhere: Prisma.DeliveryTripWhereInput = { vehicleId, startedAt: { not: null } };
     const correctionWhere: Prisma.VehicleHistoryWhereInput = { vehicleId, eventType: 'RELOCATED' };
 
-    const [trips, transfers, corrections, tripCount, transferCount, correctionCount, yards] = await Promise.all([
-      this.prisma.deliveryTrip.findMany({ where: tripWhere, orderBy: [{ startedAt: 'desc' }, { id: 'asc' }], take: reach }),
-      this.prisma.vehicleTransfer.findMany({ where: { vehicleId }, orderBy: [{ dispatchedAt: 'desc' }, { id: 'asc' }], take: reach }),
-      this.prisma.vehicleHistory.findMany({ where: correctionWhere, orderBy: [{ at: 'desc' }, { id: 'asc' }], take: reach }),
-      this.prisma.deliveryTrip.count({ where: tripWhere }),
-      this.prisma.vehicleTransfer.count({ where: { vehicleId } }),
-      this.prisma.vehicleHistory.count({ where: correctionWhere }),
-      this.prisma.yard.findMany({ select: { id: true, name: true } }),
+    const [trips, transfers, corrections, counts, yards] = await Promise.all([
+      this.prisma.deliveryTrip.findMany({ where: { id: { in: idsOf('TRIP') } }, take: query.limit }),
+      this.prisma.vehicleTransfer.findMany({ where: { id: { in: idsOf('TRANSFER') } }, take: query.limit }),
+      this.prisma.vehicleHistory.findMany({ where: { id: { in: idsOf('CORRECTION') } }, take: query.limit }),
+      after
+        ? null
+        : Promise.all([
+            this.prisma.deliveryTrip.count({ where: tripWhere }),
+            this.prisma.vehicleTransfer.count({ where: { vehicleId } }),
+            this.prisma.vehicleHistory.count({ where: correctionWhere }),
+          ]),
+      this.prisma.yard.findMany({ select: { id: true, name: true }, orderBy: { id: 'asc' }, take: MAX_YARDS }),
     ]);
     const yardNames = new Map(yards.map((y) => [y.id, y.name]));
     const yard = (id: string | null) => (id ? (yardNames.get(id) ?? 'Unknown yard') : null);
@@ -306,12 +352,15 @@ export class FleetService {
         mismatch: false,
         note: c.reason,
       })),
-    ].sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id));
+    ];
+    // Back in the page's order (the rows were read by id)
+    const order = new Map(page.items.map((k, n) => [k.id, n]));
+    rows.sort((a, b) => (order.get(`${a.kind}:${a.id}`) ?? 0) - (order.get(`${b.kind}:${b.id}`) ?? 0));
 
-    return {
-      vehicle: this.vehicleStatus(vehicle, names, yardNames),
-      ...buildPaginatedResponse(rows.slice(query.skip, reach), tripCount + transferCount + correctionCount, query.page, query.limit),
-    };
+    const vehicleView = this.vehicleStatus(vehicle, names, yardNames);
+    if (after) return { vehicle: vehicleView, items: rows, pagination: page.pagination, nextCursor: page.nextCursor };
+    const total = counts ? counts[0] + counts[1] + counts[2] : 0;
+    return { vehicle: vehicleView, ...buildPaginatedResponse(rows, total, query.page, query.limit), nextCursor: page.nextCursor };
   }
 
   async listYards(query: ListYardsQueryDto) {

@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { FleetService } from './fleet.service';
 import { ListVehiclesQueryDto, ListYardsQueryDto, VehicleHistoryQueryDto, CreateYardDto, RenameYardDto, RelocateVehicleDto } from './dto/fleet.dto';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
+import { CursorPaginationQueryDto } from '../../common/dto/cursor-query.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
@@ -41,7 +42,7 @@ export class FleetController {
   // Every journey and correction: who, taken from where, parked where, and any location mismatch
   @Get('vehicles/:id/locations')
   @RequirePermissions(PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.FLEET_MANAGE)
-  async locations(@Param('id', SafeIdPipe) id: string, @Query() query: PaginationQueryDto) {
+  async locations(@Param('id', SafeIdPipe) id: string, @Query() query: CursorPaginationQueryDto) {
     return this.fleet.vehicleLocations(id, query);
   }
 

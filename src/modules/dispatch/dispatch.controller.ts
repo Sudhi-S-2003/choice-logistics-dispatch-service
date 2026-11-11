@@ -4,6 +4,7 @@ import { DispatchService, Actor } from './dispatch.service';
 import {
   CreateTripDto,
   ListTripsQueryDto,
+  OverrideOptionsQueryDto,
   ListStagingQueryDto,
   ResequenceTripDto,
   AddStopDto,
@@ -21,6 +22,9 @@ import { MoveTripDutyDto } from '../security/dto/security.dto';
 import { SafeIdPipe } from '../../common/pipes/safe-id.pipe';
 
 export const actorOf = (user: RequestUser): Actor => ({ id: user.id, role: user.roleCode ?? 'UNKNOWN' });
+
+/** The supervisor's right to change a trip on the road (mirrors PermissionsGuard's wildcard). */
+export const canOverride = (user: RequestUser) => (user.permissions ?? []).some((p) => p === '*' || p === '*.*' || p === PERMISSIONS.TRIP_OVERRIDE);
 
 @ApiTags('Dispatch Board')
 @ApiBearerAuth()
@@ -64,7 +68,7 @@ export class DispatchController {
 
   @Get('override-options')
   @RequirePermissions(PERMISSIONS.TRIP_OVERRIDE)
-  async overrideOptions(@CompanyId() companyId: string, @Query() query: ListTripsQueryDto) {
+  async overrideOptions(@CompanyId() companyId: string, @Query() query: OverrideOptionsQueryDto) {
     return this.dispatch.overrideOptions(companyId, query);
   }
 
@@ -90,11 +94,11 @@ export class DispatchController {
     return this.dispatch.releaseTrip(actorOf(user), token, id, companyId);
   }
 
-  // Re-sequence delivery stops
+  // Re-sequence delivery stops: billing while the trip is at the godown; on the road only the supervisor (403 SUPERVISOR_ONLY)
   @Put('trips/:id/sequence')
   @RequirePermissions(PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.TRIP_OVERRIDE)
   async resequence(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: ResequenceTripDto) {
-    return this.dispatch.resequence(actorOf(user), id, companyId, dto);
+    return this.dispatch.resequence(actorOf(user), id, companyId, dto, canOverride(user));
   }
 
   // Overrides are the supervisor's alone, and only on a trip that is on the road
