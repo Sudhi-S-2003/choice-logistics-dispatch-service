@@ -12,7 +12,7 @@ import { TripCoreService } from '../trips/trip-core.service';
 import { StartTripDto, DeliverOrderDto, CompleteTripDto, CollectionDto, MyTripsQueryDto } from './dto/driver.dto';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { assertCompanyAllowed } from '../../common/utils/company-access.util';
-import { PERMISSIONS } from '../../common/constants/permissions.constant';
+import { isWildcard, PERMISSIONS } from '../../common/constants/permissions.constant';
 import { DispatchService } from '../dispatch/dispatch.service';
 import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
 import { ERROR_CODES, KAFKA_EVENTS } from '../../common/constants/business.constants';
@@ -468,14 +468,14 @@ export class DriverService {
   private assertMayView(user: RequestUser, trip: { driverId: string; tripNumber: string; companyId: string }) {
     assertCompanyAllowed(trip.companyId, user.companies);
     const perms = user.permissions ?? [];
-    if (trip.driverId !== user.id && !perms.includes('*') && !perms.includes(PERMISSIONS.TRIP_OVERRIDE)) {
+    if (trip.driverId !== user.id && !isWildcard(perms) && !perms.includes(PERMISSIONS.TRIP_OVERRIDE)) {
       throw new ForbiddenException({ error: ERROR_CODES.NOT_TRIP_DRIVER, message: `${trip.tripNumber} is assigned to another driver.` });
     }
   }
 
   private assertCollectionPermissions(user: RequestUser, collection: CollectionDto[]) {
     const perms = user.permissions ?? [];
-    const has = (p: string) => perms.includes('*') || perms.includes(p);
+    const has = (p: string) => isWildcard(perms) || perms.includes(p);
     if (collection.some((c) => c.mode === 'CASH' || c.mode === 'UPI') && !has(PERMISSIONS.CASH_COLLECT)) {
       throw new ForbiddenException(`Operation requires permission: ${PERMISSIONS.CASH_COLLECT}`);
     }

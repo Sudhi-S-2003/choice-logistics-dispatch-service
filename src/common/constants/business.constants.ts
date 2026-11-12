@@ -1,4 +1,5 @@
 import { StopStatus, TripStatus } from '@prisma/client';
+import { PERMISSIONS } from './permissions.constant';
 
 /**
  * Choice ERP Logistics & Dispatch business constants.
@@ -41,8 +42,8 @@ export const COLLECTION_MODES = ['CASH', 'UPI', 'CHEQUE'];
  * named roles (anyone but Billing and the MD); here a role is only a label for permissions, so a supervisor can grant
  * collecting to any role, and no rule reads a role's name.
  */
-export const COLLECTOR_PERMISSION = 'dispatch:trip_cash_collect';
-export const COUNTER_PERMISSION = 'cash_desk:close';
+export const COLLECTOR_PERMISSION = PERMISSIONS.TRIP_CASH_COLLECT;
+export const COUNTER_PERMISSION = PERMISSIONS.CASH_DESK_CLOSE;
 
 // e-Way Bill Part B reason code for a change of vehicle that is neither a breakdown nor transhipment
 export const EWB_PART_B_REASON_OTHER = '3';

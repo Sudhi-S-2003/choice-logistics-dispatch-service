@@ -18,9 +18,14 @@ export const PERMISSIONS = {
   FLEET_MANAGE: 'logistics:fleet_manage',
   YARD_MANAGE: 'logistics:yard_manage',
   TRANSFER: 'inventory:transfer',
-  SETTINGS_MANAGE: 'admin:settings:manage',
   STAFF_HANDOVER: 'staff:handover',
-  HANDOVER_FORCE: 'admin:roles:manage',
+  HANDOVER_FORCE: 'staff:handover_force', // The supervisor forcing a handover: the receiver need not be the caller
+  // Not route guards: who the trip-return screen offers as the cash collector, and who is the counter itself
+  TRIP_CASH_COLLECT: 'dispatch:trip_cash_collect',
+  CASH_DESK_CLOSE: 'cash_desk:close',
 } as const;
+
+/** The supervisor's wildcard holds every code; both spellings are accepted everywhere, as PermissionsGuard does. */
+export const isWildcard = (permissions: string[] | undefined): boolean => !!permissions && (permissions.includes('*') || permissions.includes('*.*'));
 
 export type PermissionCode = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];

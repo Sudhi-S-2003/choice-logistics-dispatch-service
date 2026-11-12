@@ -1,6 +1,7 @@
 /**
- * In-process checks of what runs without PostgreSQL, Redis or Kafka: the driver's delivery retry and who may re-sequence
- * stops, through the real services on stubs. It does not prove the SQL or the row locks; those run on staging.
+ * In-process checks of what runs without PostgreSQL, Redis or Kafka: the driver's delivery retry, who may re-sequence
+ * stops, the wildcard in both spellings and who may force a duty move, through the real services on stubs. It does not
+ * prove the SQL or the row locks; those run on staging.
  *
  *   npx ts-node test/exercise.ts
  */
@@ -12,7 +13,10 @@ import { ConflictException, HttpException, ValidationPipe } from '@nestjs/common
 import { Prisma } from '@prisma/client';
 import { PERMISSIONS } from '../src/common/constants/permissions.constant';
 import { RequestUser } from '../src/common/decorators/current-user.decorator';
-import { canOverride } from '../src/modules/dispatch/dispatch.controller';
+import { canOverride, DispatchController } from '../src/modules/dispatch/dispatch.controller';
+import { SecurityController } from '../src/modules/security/security.controller';
+import { DutyMoveGuardService } from '../src/modules/trips/duty-move-guard.service';
+import { PERMISSIONS_KEY } from '../src/common/decorators/permissions.decorator';
 import { DispatchService } from '../src/modules/dispatch/dispatch.service';
 import { DeliverOrderDto } from '../src/modules/driver/dto/driver.dto';
 import { DriverService } from '../src/modules/driver/driver.service';
@@ -115,6 +119,37 @@ async function main() {
     assert.strictEqual(written.length, 4);
     assert.strictEqual(canOverride(person('x', [PERMISSIONS.TRIP_OVERRIDE])), true);
     assert.strictEqual(canOverride(ANJALI), false);
+  });
+
+  await check('the supervisor\'s wildcard reads any run sheet and takes any payment in both spellings, * and *.*', () => {
+    const svc = Object.create(DriverService.prototype) as any;
+    const trip = { driverId: SURESH.id, tripNumber: 'TRIP-2026-0001', companyId: 'CTL' };
+    const inBooks = (p: RequestUser) => ({ ...p, companies: ['CTL'] }) as RequestUser;
+    const collection = [{ mode: 'CASH' }, { mode: 'CHEQUE' }] as any;
+    for (const wildcard of ['*', '*.*']) {
+      const boss = inBooks(person('usr-arun', [wildcard]));
+      assert.doesNotThrow(() => svc.assertMayView(boss, trip), wildcard);
+      assert.doesNotThrow(() => svc.assertCollectionPermissions(boss, collection), wildcard);
+    }
+    assert.doesNotThrow(() => svc.assertMayView(inBooks(person('x', [PERMISSIONS.TRIP_OVERRIDE])), trip));
+    assert.throws(() => svc.assertMayView(inBooks(person('usr-rajesh', [PERMISSIONS.DRIVER_RUN_VIEW])), trip), /assigned to another driver/);
+    assert.throws(() => svc.assertCollectionPermissions(inBooks(person('x', [PERMISSIONS.CASH_COLLECT])), collection), new RegExp(PERMISSIONS.CHEQUE_PHOTO_UPLOAD));
+    assert.throws(() => svc.assertCollectionPermissions(inBooks(person('x', [PERMISSIONS.CHEQUE_PHOTO_UPLOAD])), collection), new RegExp(PERMISSIONS.CASH_COLLECT));
+  });
+
+  await check('forcing a duty move needs staff:handover_force (or the wildcard); admin:roles:manage no longer stands in for it', async () => {
+    assert.strictEqual(PERMISSIONS.HANDOVER_FORCE, 'staff:handover_force');
+    const open = { kind: 'TRIP', tripId: 't1', companyId: 'CTL', fromUserId: SURESH.id, toUserId: 'usr-rajesh' };
+    const guard = new DutyMoveGuardService({ findOpenHandover: async () => open } as any);
+    const move = { fromUserId: SURESH.id, toUserId: 'usr-rajesh', handoverId: 'h1' };
+    for (const forcer of [person('usr-arun', ['*']), person('usr-arun', ['*.*']), person('x', [PERMISSIONS.STAFF_HANDOVER, PERMISSIONS.HANDOVER_FORCE])]) {
+      await guard.assertBackedByHandover(forcer, 'TRIP', 't1', 'CTL', move);
+    }
+    await refuses(() => guard.assertBackedByHandover(person('x', [PERMISSIONS.STAFF_HANDOVER, 'admin:roles:manage']), 'TRIP', 't1', 'CTL', move), 403, 'DUTY_MOVE_REFUSED');
+    await guard.assertBackedByHandover(person('usr-rajesh', [PERMISSIONS.STAFF_HANDOVER]), 'TRIP', 't1', 'CTL', move);
+    for (const [controller, method] of [[DispatchController, 'moveDriver'], [SecurityController, 'moveClaim']] as const) {
+      assert.deepStrictEqual(Reflect.getMetadata(PERMISSIONS_KEY, (controller.prototype as any)[method]), [PERMISSIONS.STAFF_HANDOVER, PERMISSIONS.HANDOVER_FORCE], `${controller.name}.${method}`);
+    }
   });
 
   // --- Data access (AGENT.md §3.3, §3.9)
