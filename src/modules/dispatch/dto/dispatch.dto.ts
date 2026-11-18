@@ -100,8 +100,25 @@ export class ListTripsQueryDto extends CursorPaginationQueryDto {
   sortOrder: 'asc' | 'desc' = 'desc';
 }
 
-/** The override dialogs always list open trips, newest first, so status and sort are refused rather than ignored. */
+/**
+ * The override dialogs always list open trips, newest first, so status and sort are refused rather than ignored. page and
+ * limit page the trips; addablePage and addableLimit page the orders that can be added (addableLimit defaults to limit).
+ */
 export class OverrideOptionsQueryDto extends PaginationQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100000)
+  addablePage?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  addableLimit?: number;
+
   @FilterId()
   driverId?: string;
 

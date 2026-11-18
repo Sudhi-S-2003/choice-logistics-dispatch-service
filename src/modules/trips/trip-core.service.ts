@@ -29,6 +29,13 @@ export const TRIP_DETAIL_INCLUDE = {
   },
 } satisfies Prisma.DeliveryTripInclude;
 
+/**
+ * A trip's stopCount wherever a screen shows one (GET /dispatch/trips, GET /dispatch/override-options, GET /driver/trips,
+ * and activeTrip on GET /fleet/board and GET /fleet/vehicles/:id/locations): the stops still on it. A stop removed, moved
+ * or returned to the depot keeps its row for the history, and is not counted.
+ */
+export const LIVE_STOP_COUNT = { select: { stops: { where: { status: { in: LIVE_STOP_STATUSES } } } } } satisfies Prisma.DeliveryTripInclude['_count'];
+
 export type TripDetail = Prisma.DeliveryTripGetPayload<{ include: typeof TRIP_DETAIL_INCLUDE }>;
 export type StopDetail = TripDetail['stops'][number];
 
@@ -233,7 +240,8 @@ export class TripCoreService {
     });
   }
 
-  toTripSummary(t: Prisma.DeliveryTripGetPayload<{ include: { vehicle: true; _count: { select: { stops: true } } } }>) {
+  /** One row of a dispatch trip list; the trip is read with LIVE_STOP_COUNT. */
+  toTripSummary(t: Prisma.DeliveryTripGetPayload<{ include: { vehicle: true; _count: typeof LIVE_STOP_COUNT } }>) {
     return {
       tripId: t.id,
       tripNumber: t.tripNumber,

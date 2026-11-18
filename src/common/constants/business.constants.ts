@@ -79,6 +79,8 @@ export const KAFKA_EVENTS = {
   STOPS_RESEQUENCED: 'choice.logistics.stops_resequenced',
   TRIP_CLOSED: 'choice.logistics.trip_closed',
   TRIP_DUTY_MOVED: 'choice.logistics.trip_duty_moved',
+  // A trip's driver changed after assignment: { tripId, driverId, orderIds } (the orders on its live stops)
+  TRIP_DRIVER_CHANGED: 'choice.logistics.trip_driver_changed',
   TRIP_CANCELLED: 'choice.logistics.trip_cancelled',
   ORDER_CREDIT_HOLD: 'choice.order.credit_hold',
   ORDER_CREDIT_REJECTED: 'choice.order.credit_rejected',
@@ -154,4 +156,16 @@ export const ERROR_CODES = {
   LAST_YARD: 'LAST_YARD',
   SAME_YARD: 'SAME_YARD',
   REASON_REQUIRED: 'REASON_REQUIRED',
+  // Vehicle master (vehicles.service.ts)
+  VEHICLE_EXISTS: 'VEHICLE_EXISTS',
+  VEHICLE_RETIRED: 'VEHICLE_RETIRED',
+  VEHICLE_ACTIVE: 'VEHICLE_ACTIVE',
+  VEHICLE_IN_MAINTENANCE: 'VEHICLE_IN_MAINTENANCE',
+  NOT_IN_MAINTENANCE: 'NOT_IN_MAINTENANCE',
+  REG_NUMBER_INVALID: 'REG_NUMBER_INVALID',
+  REG_NUMBER_LOCKED: 'REG_NUMBER_LOCKED',
+  OWNER_NAME_REQUIRED: 'OWNER_NAME_REQUIRED',
+  DOCUMENT_NOT_FOUND: 'DOCUMENT_NOT_FOUND',
+  DOCUMENT_DATES_INVALID: 'DOCUMENT_DATES_INVALID',
+  DATE_INVALID: 'DATE_INVALID',
 } as const;

@@ -42,6 +42,13 @@ export interface DispatchOrderLine {
   verifiedQty: Prisma.Decimal | null;
 }
 
+/** The statutory documents order-sales holds on an order: its invoice, and the IRN and e-Way Bill number if issued. */
+export interface OrderDocuments {
+  invoiceNo: string | null;
+  irn: string | null;
+  ewbNo: string | null;
+}
+
 export interface OrderPageFilter {
   search?: string;
   customerId?: string;
@@ -138,6 +145,28 @@ export class OrderReaderService implements OnModuleDestroy {
       readQuery<{ total: string }>(this.pool, 'choice_order_db', `SELECT COUNT(*) AS total FROM v_dispatch_orders WHERE ${where}`, countParams),
     ]);
     return { items: rows.map((r) => this.toOrder(r)), total: Number(count[0]?.total ?? 0) };
+  }
+
+  /**
+   * The invoice, IRN and e-Way Bill number on each order. order-sales stamps them from compliance's document_minted event,
+   * an IRN or e-Way Bill the retry worker obtained after the release included. They only make a screen fuller, so an
+   * outage reads as nothing known and never stops the work.
+   */
+  async documentsOf(orderIds: string[]): Promise<Map<string, OrderDocuments>> {
+    const unique = [...new Set(orderIds.filter(Boolean))];
+    if (unique.length === 0) return new Map();
+    try {
+      const rows = await readQuery<{ order_id: string; invoice_no: string | null; irn: string | null; ewb_no: string | null }>(
+        this.pool,
+        'choice_order_db',
+        `SELECT order_id, invoice_no, einvoice->>'irn' AS irn, eway_bill->>'ewbNo' AS ewb_no
+           FROM v_dispatch_orders WHERE order_id = ANY($1::text[])`,
+        [unique],
+      );
+      return new Map(rows.map((r) => [r.order_id, { invoiceNo: r.invoice_no, irn: r.irn || null, ewbNo: r.ewb_no || null }]));
+    } catch {
+      return new Map();
+    }
   }
 
   async findLines(orderIds: string[]): Promise<DispatchOrderLine[]> {

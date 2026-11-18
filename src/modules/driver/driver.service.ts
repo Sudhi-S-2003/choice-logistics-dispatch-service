@@ -8,7 +8,7 @@ import {
 import { Prisma, TripStatus, VehicleStatus } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { MediaStorageService } from '../../infrastructure/storage/media-storage.service';
-import { TripCoreService } from '../trips/trip-core.service';
+import { LIVE_STOP_COUNT, TripCoreService } from '../trips/trip-core.service';
 import { StartTripDto, DeliverOrderDto, CompleteTripDto, CollectionDto, MyTripsQueryDto } from './dto/driver.dto';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { assertCompanyAllowed } from '../../common/utils/company-access.util';
@@ -17,6 +17,7 @@ import { DispatchService } from '../dispatch/dispatch.service';
 import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
 import { ERROR_CODES, KAFKA_EVENTS } from '../../common/constants/business.constants';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
+import { countOf, plural } from '../../common/utils/plural.util';
 
 const GEO = /^\s*(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$/;
 const NO_YARD = 'No yard recorded';
@@ -49,7 +50,7 @@ export class DriverService {
     const [trips, total] = await Promise.all([
       this.prisma.deliveryTrip.findMany({
         where,
-        include: { vehicle: true, _count: { select: { stops: true } } },
+        include: { vehicle: true, _count: LIVE_STOP_COUNT },
         skip: query.skip,
         take: query.limit,
         orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
@@ -167,7 +168,7 @@ export class DriverService {
       // Trip-level entry after the per-order ones, as for the release, so the newest-first log leads with it
       await this.core.audit(tx, {
         action: 'TRIP_STARTED',
-        detail: `${trip.tripNumber} left on ${trip.vehicle.regNumber} at ${km} km with ${stops.length} stop(s); taken from ${yard.name}`,
+        detail: `${trip.tripNumber} left on ${trip.vehicle.regNumber} at ${km} km with ${countOf(stops.length, 'stop')}; taken from ${yard.name}`,
         actorId: user.id,
         companyId: trip.companyId,
         tripId: trip.id,
@@ -176,7 +177,8 @@ export class DriverService {
         tripId: trip.id,
         tripNumber: trip.tripNumber,
         vehicleReg: trip.vehicle.regNumber,
-        driverId: user.id,
+        // The trip's driver: assertDriver has made sure it is the caller
+        driverId: trip.driverId,
         orderIds: stops.map((s) => s.orderId),
         startOdometer: toNumber(odometer),
         startedAt: startedAt.toISOString(),
@@ -363,7 +365,7 @@ export class DriverService {
     if (pending.length > 0) {
       throw new ConflictException({
         error: ERROR_CODES.TRIP_HAS_PENDING_STOPS,
-        message: `${pending.length} stop(s) are still pending delivery: ${pending.map((s) => s.orderNo).join(', ')}. Deliver them or ask the supervisor to remove them.`,
+        message: `${countOf(pending.length, 'stop')} ${plural(pending.length, 'is', 'are')} still pending delivery: ${pending.map((s) => s.orderNo).join(', ')}. Deliver ${plural(pending.length, 'it', 'them')} or ask the supervisor to remove ${plural(pending.length, 'it', 'them')}.`,
         details: { pendingOrderIds: pending.map((s) => s.orderId) },
       });
     }

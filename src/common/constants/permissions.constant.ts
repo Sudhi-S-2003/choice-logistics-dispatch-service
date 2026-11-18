@@ -17,6 +17,8 @@ export const PERMISSIONS = {
   CASH_COLLECT: 'delivery:cash_collect',
   FLEET_MANAGE: 'logistics:fleet_manage',
   YARD_MANAGE: 'logistics:yard_manage',
+  // Add, edit, retire and service vehicles and keep their papers. Not logistics:fleet_manage, which the MD holds to read the board
+  VEHICLE_MANAGE: 'logistics:vehicle_manage',
   TRANSFER: 'inventory:transfer',
   STAFF_HANDOVER: 'staff:handover',
   HANDOVER_FORCE: 'staff:handover_force', // The supervisor forcing a handover: the receiver need not be the caller

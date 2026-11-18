@@ -1,9 +1,11 @@
-import { PrismaClient, VehicleStatus, YardKind, TripStatus } from '@prisma/client';
+import { FuelType, PrismaClient, VehicleDocumentKind, VehicleStatus, YardKind, TripStatus } from '@prisma/client';
 
 const prisma = new PrismaClient();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const daysAgo = (days: number) => new Date(Date.now() - days * DAY_MS);
+// A DATE column's value, `days` from today (negative: in the past)
+const dateIn = (days: number) => new Date(`${new Date(Date.now() + days * DAY_MS).toISOString().slice(0, 10)}T00:00:00.000Z`);
 
 const yards = [
   { id: 'yard-01-chackai', name: 'Chackai Yard', kind: YardKind.PARKING },
@@ -14,24 +16,59 @@ const yards = [
 ];
 
 const vehicles = [
-  { id: 'veh-tata-ace', regNumber: 'KL-01-BR-7567', model: 'Tata Ace Gold', payloadCapacity: 750, currentOdometer: 48250, currentYardId: 'yard-01-chackai' },
-  { id: 'veh-dost', regNumber: 'KL-01-CD-2231', model: 'Ashok Leyland Dost+', payloadCapacity: 1500, currentOdometer: 63410, currentYardId: 'yard-01-chackai' },
-  { id: 'veh-eicher-reefer', regNumber: 'KL-22-AF-9087', model: 'Eicher Pro 2049 Reefer', payloadCapacity: 2500, currentOdometer: 91877, currentYardId: 'yard-02-pettah' },
-  { id: 'veh-bolero-pickup', regNumber: 'KL-01-AZ-4410', model: 'Mahindra Bolero Pik-Up', payloadCapacity: 1300, currentOdometer: 120540, currentYardId: 'yard-02-pettah', status: VehicleStatus.MAINTENANCE },
+  { id: 'veh-tata-ace', regNumber: 'KL-01-BR-7567', model: 'Tata Ace Gold', payloadCapacity: 750, currentOdometer: 48250, currentYardId: 'yard-01-chackai', fuelType: FuelType.DIESEL },
+  { id: 'veh-dost', regNumber: 'KL-01-CD-2231', model: 'Ashok Leyland Dost+', payloadCapacity: 1500, currentOdometer: 63410, currentYardId: 'yard-01-chackai', fuelType: FuelType.DIESEL },
+  { id: 'veh-eicher-reefer', regNumber: 'KL-22-AF-9087', model: 'Eicher Pro 2049 Reefer', payloadCapacity: 2500, currentOdometer: 91877, currentYardId: 'yard-02-pettah', fuelType: FuelType.DIESEL },
+  { id: 'veh-bolero-pickup', regNumber: 'KL-01-AZ-4410', model: 'Mahindra Bolero Pik-Up', payloadCapacity: 1300, currentOdometer: 120540, currentYardId: 'yard-02-pettah', status: VehicleStatus.MAINTENANCE, fuelType: FuelType.DIESEL },
+];
+
+// Each vehicle's papers in force. The Dost's PUC has run out and the reefer's insurance is due within the month, so the
+// vehicles page and the assign dialog show both warnings on staging
+const papers: { vehicleId: string; kind: VehicleDocumentKind; number: string; from: number; until: number }[] = [
+  ...['veh-tata-ace', 'veh-dost', 'veh-eicher-reefer', 'veh-bolero-pickup'].flatMap((vehicleId, n) => [
+    { vehicleId, kind: VehicleDocumentKind.RC, number: `RC-KL-${4410 + n}`, from: -1800, until: 3600 },
+    { vehicleId, kind: VehicleDocumentKind.FITNESS, number: `FC-${7700 + n}`, from: -200, until: 530 },
+    { vehicleId, kind: VehicleDocumentKind.PERMIT, number: `GP-KL-${2200 + n}`, from: -300, until: 1460 },
+  ]),
+  { vehicleId: 'veh-tata-ace', kind: VehicleDocumentKind.INSURANCE, number: 'POL-UI-88213', from: -120, until: 245 },
+  { vehicleId: 'veh-dost', kind: VehicleDocumentKind.INSURANCE, number: 'POL-UI-88214', from: -60, until: 305 },
+  { vehicleId: 'veh-eicher-reefer', kind: VehicleDocumentKind.INSURANCE, number: 'POL-NI-50177', from: -345, until: 20 },
+  { vehicleId: 'veh-bolero-pickup', kind: VehicleDocumentKind.INSURANCE, number: 'POL-NI-50178', from: -90, until: 275 },
+  { vehicleId: 'veh-tata-ace', kind: VehicleDocumentKind.PUC, number: 'PUC-KL01-3391', from: -100, until: 80 },
+  { vehicleId: 'veh-dost', kind: VehicleDocumentKind.PUC, number: 'PUC-KL01-3392', from: -190, until: -10 },
+  { vehicleId: 'veh-eicher-reefer', kind: VehicleDocumentKind.PUC, number: 'PUC-KL22-1180', from: -40, until: 140 },
+  { vehicleId: 'veh-bolero-pickup', kind: VehicleDocumentKind.PUC, number: 'PUC-KL01-3395', from: -30, until: 150 },
 ];
 
 async function main() {
-  console.log('🌱 Starting database seed for logistics-dispatch-service...');
+  console.log('Starting database seed for logistics-dispatch-service...');
 
   for (const y of yards) {
     await prisma.yard.upsert({ where: { id: y.id }, update: {}, create: y });
   }
-  console.log(`✅ Seeded ${yards.length} yards & staging bays`);
+  console.log(`Seeded ${yards.length} yards & staging bays`);
 
   for (const v of vehicles) {
     await prisma.vehicle.upsert({ where: { id: v.id }, update: {}, create: v });
   }
-  console.log(`✅ Seeded ${vehicles.length} delivery vehicles`);
+  console.log(`Seeded ${vehicles.length} delivery vehicles`);
+
+  for (const [n, p] of papers.entries()) {
+    const id = `vdoc-${String(n + 1).padStart(3, '0')}`;
+    await prisma.vehicleDocument.upsert({
+      where: { id },
+      update: {},
+      create: { id, vehicleId: p.vehicleId, kind: p.kind, number: p.number, validFrom: dateIn(p.from), validUntil: dateIn(p.until), createdBy: 'usr-arun' },
+    });
+  }
+  console.log(`Seeded ${papers.length} vehicle papers`);
+
+  // The Bolero is in the workshop: its open stay, so it can be brought back from the vehicles page
+  await prisma.vehicleMaintenance.upsert({
+    where: { id: 'vmnt-001' },
+    update: {},
+    create: { id: 'vmnt-001', vehicleId: 'veh-bolero-pickup', reason: 'Clutch plate and brake pads', startedAt: daysAgo(3), startedBy: 'usr-arun', startOdometer: 120540, expectedBackOn: dateIn(4), workshop: 'Pettah Motors' },
+  });
 
   // Historical closed trip matching order-sales seed ord-2026-0005 (delivered, invoiced FW-05601/26-27)
   if (!(await prisma.deliveryTrip.findUnique({ where: { id: 'trip-0041' } }))) {
@@ -111,13 +148,13 @@ async function main() {
         { vehicleId: 'veh-tata-ace', eventType: 'TRIP_CLOSED', tripId: 'trip-0041', toYardId: 'yard-01-chackai', odometer: 48250, byUserId: 'usr-suresh', reason: '22.0 km', at: daysAgo(2) },
       ],
     });
-    console.log('✅ Seeded historical trip TRIP-2026-0041');
+    console.log('Seeded historical trip TRIP-2026-0041');
   }
 
   // Keep the trip series ahead of the seeded trips
   await prisma.documentSequence.upsert({ where: { key: 'TRIP:CTL:2026' }, update: {}, create: { key: 'TRIP:CTL:2026', lastValue: 44 } });
 
-  console.log('🎉 logistics-dispatch-service seed completed successfully!');
+  console.log('logistics-dispatch-service seed completed successfully!');
 }
 
 // Demo data. A real deployment never loads it: the test server opts in by name
@@ -128,7 +165,7 @@ if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_SEED !== 'tr
 
 main()
   .catch((e) => {
-    console.error('❌ Seed failed:', e);
+    console.error('Seed failed:', e);
     process.exit(1);
   })
   .finally(async () => {

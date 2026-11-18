@@ -11,6 +11,7 @@ import { Actor } from '../dispatch/dispatch.service';
 import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
 import { ERROR_CODES, KAFKA_EVENTS, PRE_RELEASE_STATUSES } from '../../common/constants/business.constants';
 import { dec, toNumber } from '../../common/utils/money.util';
+import { countOf, plural } from '../../common/utils/plural.util';
 
 /**
  * Separation of duties: the load is checked by security, not by the desk that billed it. By name, so the supervisor's
@@ -165,7 +166,7 @@ export class SecurityService {
     const lineIds = new Set(stop.lines.map((l) => l.orderLineId));
     const unknown = dto.lineIds.filter((id) => !lineIds.has(id));
     if (unknown.length > 0) {
-      throw new NotFoundException({ error: ERROR_CODES.LINE_NOT_FOUND, message: `${stop.orderNo} has no line(s) ${unknown.join(', ')}` });
+      throw new NotFoundException({ error: ERROR_CODES.LINE_NOT_FOUND, message: `${stop.orderNo} has no ${plural(unknown.length, 'line')} ${unknown.join(', ')}` });
     }
 
     // The first tick claims the load check; after that only its holder works it
@@ -287,7 +288,7 @@ export class SecurityService {
       for (const s of live) {
         await this.core.audit(tx, {
           action: 'LOAD_CHECKED',
-          detail: `${s.lines.length} line(s) checked on ${reg} (${trip.tripNumber} stop ${s.priority})`,
+          detail: `${countOf(s.lines.length, 'line')} checked on ${reg} (${trip.tripNumber} stop ${s.priority})`,
           actorId: actor.id,
           companyId: trip.companyId,
           tripId: trip.id,
@@ -296,7 +297,7 @@ export class SecurityService {
       }
       await this.core.audit(tx, {
         action: 'TRIP_LOAD_CHECKED',
-        detail: `${trip.tripNumber} on ${reg}: load check signed off, ${live.length} order(s); ready for billing to release`,
+        detail: `${trip.tripNumber} on ${reg}: load check signed off, ${countOf(live.length, 'order')}; ready for billing to release`,
         actorId: actor.id,
         companyId: trip.companyId,
         tripId: trip.id,

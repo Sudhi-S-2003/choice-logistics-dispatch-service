@@ -1,15 +1,18 @@
 /**
  * In-process checks of what runs without PostgreSQL, Redis or Kafka: the driver's delivery retry, who may re-sequence
- * stops, the wildcard in both spellings and who may force a duty move, through the real services on stubs. It does not
+ * stops, the wildcard in both spellings, who may force a duty move and what the godown may read of the fleet, through the
+ * real services and guard on stubs. It does not
  * prove the SQL or the row locks; those run on staging.
  *
  *   npx ts-node test/exercise.ts
  */
 import 'reflect-metadata';
 import * as assert from 'assert';
-import { readFileSync } from 'fs';
+import { spawnSync } from 'child_process';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
-import { ConflictException, HttpException, ValidationPipe } from '@nestjs/common';
+import { ConflictException, ConsoleLogger, ExecutionContext, ForbiddenException, HttpException, Logger, RequestMethod, ValidationPipe } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PERMISSIONS } from '../src/common/constants/permissions.constant';
 import { RequestUser } from '../src/common/decorators/current-user.decorator';
@@ -18,9 +21,23 @@ import { SecurityController } from '../src/modules/security/security.controller'
 import { DutyMoveGuardService } from '../src/modules/trips/duty-move-guard.service';
 import { PERMISSIONS_KEY } from '../src/common/decorators/permissions.decorator';
 import { DispatchService } from '../src/modules/dispatch/dispatch.service';
-import { DeliverOrderDto } from '../src/modules/driver/dto/driver.dto';
+import { DeliverOrderDto, MyTripsQueryDto } from '../src/modules/driver/dto/driver.dto';
 import { DriverService } from '../src/modules/driver/driver.service';
-import { ListTripsQueryDto } from '../src/modules/dispatch/dto/dispatch.dto';
+import { ListTripsQueryDto, OverrideOptionsQueryDto } from '../src/modules/dispatch/dto/dispatch.dto';
+import { TripCoreService } from '../src/modules/trips/trip-core.service';
+import { OrderReaderService } from '../src/infrastructure/readers/order-reader.service';
+import { KAFKA_EVENTS, LIVE_STOP_STATUSES } from '../src/common/constants/business.constants';
+import { ComplianceReaderService } from '../src/infrastructure/readers/compliance-reader.service';
+import { METHOD_METADATA } from '@nestjs/common/constants';
+import { Reflector } from '@nestjs/core';
+import { PermissionsGuard } from '../src/common/guards/permissions.guard';
+import { FleetController } from '../src/modules/fleet/fleet.controller';
+import { FleetService } from '../src/modules/fleet/fleet.service';
+import { DriverController } from '../src/modules/driver/driver.controller';
+import { DocumentsController } from '../src/modules/documents/documents.controller';
+import { normaliseRegNumber, VehicleService } from '../src/modules/fleet/vehicles.service';
+import { nextPaperDue, papersInForce } from '../src/modules/fleet/vehicle-papers';
+import { ListVehiclesQueryDto, StartMaintenanceDto, UpdateVehicleDocumentDto, VehicleDocumentDto } from '../src/modules/fleet/dto/fleet.dto';
 
 const results: { name: string; ok: boolean; error?: string }[] = [];
 async function check(name: string, run: () => Promise<unknown> | unknown) {
@@ -32,6 +49,16 @@ async function check(name: string, run: () => Promise<unknown> | unknown) {
   }
 }
 const codeOf = (err: unknown) => ((err as HttpException).getResponse?.() as any)?.error;
+/** Runs with Nest's log lines collected instead of printed, then puts the console logger back. */
+async function withLogs<T>(run: () => Promise<T> | T, lines: string[] = []): Promise<T> {
+  const keep = (message: unknown) => void lines.push(String(message));
+  Logger.overrideLogger({ log: keep, error: keep, warn: keep, debug: keep, verbose: keep, fatal: keep });
+  try {
+    return await run();
+  } finally {
+    Logger.overrideLogger(new ConsoleLogger());
+  }
+}
 async function refuses(run: () => Promise<unknown>, status: number, code: string, message?: RegExp) {
   try {
     await run();
@@ -60,6 +87,35 @@ function driverWith(pod: Record<string, unknown> | null, deliverOnce: () => Prom
   return svc as DriverService;
 }
 const firstPod = { orderId: 'o1', driverId: SURESH.id, sourceRequestId: 'pod-1', deliveredAt, collections: [{ amount: new Prisma.Decimal(1200) }] };
+
+/**
+ * Stands in for pg when scripts/set-reader-password.js runs: says who connected where, whether with the expected password
+ * (never the password itself), and which statements ran. The reader role signs in only when FAKE_PG_PROBE is "ok";
+ * otherwise its sign-in fails with FAKE_PG_PROBE as the error code.
+ */
+const FAKE_PG = `
+const Module = require('module');
+const load = Module._load;
+class Client {
+  constructor({ connectionString }) { this.url = new URL(connectionString); }
+  on() {}
+  async connect() {
+    const user = decodeURIComponent(this.url.username);
+    const which = decodeURIComponent(this.url.password) === process.env.FAKE_PG_EXPECT ? 'the reader password' : 'another password';
+    console.log('connect ' + user + '@' + this.url.host + this.url.pathname + this.url.search + ' with ' + which);
+    if (user.endsWith('_reader') && process.env.FAKE_PG_PROBE !== 'ok') {
+      const err = new Error('password authentication failed for user ' + user);
+      err.code = process.env.FAKE_PG_PROBE;
+      throw err;
+    }
+  }
+  async query(sql) { console.log('query ' + (sql.startsWith('ALTER ROLE') ? 'ALTER ROLE' : sql)); }
+  async end() {}
+  escapeIdentifier(v) { return '"' + v + '"'; }
+  escapeLiteral(v) { return "'" + v + "'"; }
+}
+Module._load = function (request, ...rest) { return request === 'pg' ? { Client } : load.call(this, request, ...rest); };
+`;
 
 async function main() {
   await check('a delivery retried with the same sourceRequestId returns the first success, not 409 already DELIVERED', async () => {
@@ -90,7 +146,7 @@ async function main() {
     assert.match(source, /sourceRequestId: dto\.sourceRequestId \?\? null,/);
     const schema = readFileSync(join(process.cwd(), 'prisma', 'schema.prisma'), 'utf8');
     assert.match(schema, /@@unique\(\[driverId, sourceRequestId\]\)/);
-    const migration = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261109100000_delivery_request_id', 'migration.sql'), 'utf8');
+    const migration = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261105000000_init', 'migration.sql'), 'utf8');
     assert.match(migration, /CREATE UNIQUE INDEX "proofs_of_delivery_driverId_sourceRequestId_key"/);
     const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
     await assert.rejects(() => pipe.transform({ receiverName: 'Ravi', sourceRequestId: 'bad id!' }, { type: 'body', metatype: DeliverOrderDto }));
@@ -152,6 +208,62 @@ async function main() {
     }
   });
 
+  await check('the godown (inventory:transfer) reads GET /fleet/transfer-vehicles and nothing more of the fleet; no write lets it in', () => {
+    const guard = new PermissionsGuard(new Reflector());
+    const through = (user: RequestUser, controller: Function, method: string) => {
+      const handler = (controller.prototype as any)[method];
+      assert.ok(handler, `${controller.name}.${method}`);
+      const context = { getHandler: () => handler, getClass: () => controller, switchToHttp: () => ({ getRequest: () => ({ user }) }) } as unknown as ExecutionContext;
+      return guard.canActivate(context);
+    };
+    const MANOJ = person('usr-manoj', [PERMISSIONS.TRANSFER, 'inventory:stock_read']);
+    assert.strictEqual(through(MANOJ, FleetController, 'transferVehicles'), true);
+    assert.strictEqual(through(MANOJ, FleetController, 'listYards'), true, 'the yard picker already let the godown in');
+    for (const [controller, method] of [[FleetController, 'listVehicles'], [FleetController, 'board'], [FleetController, 'relocate'], [FleetController, 'createYard'], [DispatchController, 'fleet']] as const) {
+      assert.throws(() => through(MANOJ, controller, method), ForbiddenException, `${controller.name}.${method}`);
+    }
+    // The supervisor's wildcard in both spellings; the dispatcher does not need it (the assign dialog has GET /dispatch/fleet)
+    for (const wildcard of ['*', '*.*']) assert.strictEqual(through(person('usr-arun', [wildcard]), FleetController, 'transferVehicles'), true, wildcard);
+    assert.throws(() => through(ANJALI, FleetController, 'transferVehicles'), ForbiddenException);
+    // Every write in the service: inventory:transfer is in none of them
+    for (const controller of [FleetController, DispatchController, SecurityController, DriverController, DocumentsController]) {
+      for (const method of Object.getOwnPropertyNames(controller.prototype)) {
+        const handler = (controller.prototype as any)[method];
+        const verb = Reflect.getMetadata(METHOD_METADATA, handler);
+        if (verb === undefined || verb === RequestMethod.GET) continue;
+        assert.ok(!(Reflect.getMetadata(PERMISSIONS_KEY, handler) ?? []).includes(PERMISSIONS.TRANSFER), `${controller.name}.${method} lets inventory:transfer write`);
+      }
+    }
+  });
+
+  await check('the transfer vehicle list answers only the form\'s fields, reads no odometer or payload, and says what a busy vehicle is on', async () => {
+    let asked: any;
+    const svc = Object.create(FleetService.prototype) as any;
+    svc.prisma = {
+      vehicle: {
+        findMany: async (args: any) => {
+          asked = args;
+          return [
+            { id: 'v1', regNumber: 'KL-01-AB-1234', model: 'Tata Ace', status: 'AVAILABLE', currentYardId: 'y1', currentYard: { name: 'Chackai Yard' }, trips: [], transfers: [] },
+            { id: 'v2', regNumber: 'KL-01-CD-5678', model: 'Eicher Pro', status: 'ON_TRIP', currentYardId: null, currentYard: null, trips: [{ tripNumber: 'TRIP-2026-0007' }], transfers: [] },
+            { id: 'v3', regNumber: 'KL-01-EF-9012', model: 'Bolero Pickup', status: 'AVAILABLE', currentYardId: 'y2', currentYard: { name: 'Pettah Depot' }, trips: [], transfers: [{ challanNo: 'DC-2026-0003' }] },
+          ];
+        },
+      },
+    };
+    const { vehicles } = await svc.transferVehicles();
+    assert.deepStrictEqual(Object.keys(asked.select).sort(), ['currentYard', 'currentYardId', 'id', 'model', 'regNumber', 'status', 'transfers', 'trips']);
+    assert.ok(asked.take > 0, 'bounded');
+    assert.deepStrictEqual(asked.select.trips.select, { tripNumber: true });
+    assert.deepStrictEqual(asked.select.transfers.select, { challanNo: true });
+    assert.deepStrictEqual(asked.select.transfers.where, { status: 'IN_TRANSIT' });
+    assert.deepStrictEqual(vehicles, [
+      { id: 'v1', regNumber: 'KL-01-AB-1234', model: 'Tata Ace', status: 'AVAILABLE', currentYardId: 'y1', yardName: 'Chackai Yard', onTrip: null, onTransfer: null },
+      { id: 'v2', regNumber: 'KL-01-CD-5678', model: 'Eicher Pro', status: 'ON_TRIP', currentYardId: null, yardName: null, onTrip: 'TRIP-2026-0007', onTransfer: null },
+      { id: 'v3', regNumber: 'KL-01-EF-9012', model: 'Bolero Pickup', status: 'AVAILABLE', currentYardId: 'y2', yardName: 'Pettah Depot', onTrip: null, onTransfer: 'DC-2026-0003' },
+    ]);
+  });
+
   // --- Data access (AGENT.md §3.3, §3.9)
 
   await check('vehicle locations is one UNION ALL ordered at, source, id, paged by keyset; no source is read whole', () => {
@@ -178,11 +290,590 @@ async function main() {
     assert.match(security, /tripStopLine\.count\(\{ where: \{ stopId: stop\.id, loaded: true \} \}\)/);
   });
 
-  await check('the migration adds the trip keyset, driver, vehicle and activity feed indexes', () => {
-    const sql = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261109200000_keyset_indexes', 'migration.sql'), 'utf8');
-    for (const index of ['delivery_trips_companyId_createdAt_id_idx', 'delivery_trips_driverId_createdAt_idx', 'delivery_trips_vehicleId_startedAt_idx', 'trip_audit_logs_at_id_idx']) {
+  await check('one migration, init, with the trip keyset, driver, vehicle and activity feed indexes and the vehicle master tables', () => {
+    const folders = readdirSync(join(process.cwd(), 'prisma', 'migrations')).filter((name) => name !== 'migration_lock.toml');
+    assert.deepStrictEqual(folders, ['20261105000000_init']);
+    const sql = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261105000000_init', 'migration.sql'), 'utf8');
+    for (const index of ['delivery_trips_companyId_createdAt_id_idx', 'delivery_trips_driverId_createdAt_idx', 'delivery_trips_vehicleId_startedAt_idx', 'trip_audit_logs_at_id_idx', 'vehicles_active_regNumber_idx', 'vehicle_documents_vehicleId_kind_validUntil_idx']) {
       assert.match(sql, new RegExp(`CREATE INDEX "${index}"`));
     }
+    assert.match(sql, /CREATE TABLE "vehicle_documents"/);
+    assert.match(sql, /CREATE TABLE "vehicle_maintenance"/);
+  });
+
+  // --- Dispatch answers: remove-stop, the override dialogs, the documents on a trip's stops
+
+  await check('remove-stop answers the order number and the invoice number of the stop it took off the trip (null if never invoiced)', async () => {
+    const stop: any = {
+      id: 's1',
+      tripId: 't1',
+      orderId: 'o1',
+      orderNo: 'ORD-2026-0042',
+      invoiceNo: 'CW-10171/26-27',
+      priority: 2,
+      status: 'PENDING',
+      einvoice: { irn: 'a'.repeat(64) },
+      ewayBill: { ewbNo: '391000000001' },
+      trip: { tripNumber: 'TRIP-2026-0007', companyId: 'CTL', status: 'OUT_FOR_DELIVERY', vehicle: { regNumber: 'KL-01-AB-1234' } },
+    };
+    const svc = Object.create(DispatchService.prototype) as any;
+    svc.core = {
+      requireReason: (r: string) => r.trim(),
+      findLiveStop: async () => stop,
+      assertStopInCompany: () => undefined,
+      audit: async () => undefined,
+      publish: async () => undefined,
+    };
+    svc.staff = { namesOf: async () => new Map([[ARUN.id, 'Arun']]) };
+    svc.prisma = { $transaction: async (run: any) => run({ tripStop: { update: async () => undefined }, tripOverrideLog: { create: async () => undefined } }) };
+    const remove = () => (svc as DispatchService).removeStop({ id: ARUN.id, role: 'ADMIN' }, 'o1', 'CTL', { reason: ' Shop closed ' });
+    assert.deepStrictEqual(await remove(), {
+      orderId: 'o1',
+      orderNo: 'ORD-2026-0042',
+      invoiceNo: 'CW-10171/26-27',
+      tripId: 't1',
+      status: 'RETURNED_TO_DEPOT',
+      message: 'ORD-2026-0042 removed from TRIP-2026-0007; goods return to depot with their invoice.',
+    });
+    stop.invoiceNo = null;
+    assert.strictEqual((await remove()).invoiceNo, null);
+  });
+
+  await check('override-options trips carry the driver\'s and collector\'s names, count only the stops still on the trip, and both lists page with the usual meta', async () => {
+    const pipe = new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true });
+    const query = (value: object) => pipe.transform(value, { type: 'query', metatype: OverrideOptionsQueryDto }) as Promise<OverrideOptionsQueryDto>;
+    const trip = (id: string, status: string, driverId: string, collectorId: string | null, live: number) => ({
+      id,
+      tripNumber: `TRIP-2026-00${id.slice(1)}`,
+      companyId: 'CTL',
+      status,
+      vehicleId: 'v1',
+      vehicle: { regNumber: 'KL-01-AB-1234' },
+      driverId,
+      routeName: 'Pettah',
+      collectorId,
+      _count: { stops: live },
+      loadCheckedAt: null,
+      releasedAt: null,
+      startedAt: null,
+      closedAt: null,
+      createdAt: new Date('2026-11-19T04:30:00.000Z'),
+    });
+    let tripArgs: any;
+    const paged: unknown[][] = [];
+    const svc = Object.create(DispatchService.prototype) as any;
+    svc.core = new TripCoreService({} as any, {} as any);
+    svc.prisma = {
+      deliveryTrip: {
+        findMany: async (args: any) => {
+          tripArgs = args;
+          return [trip('t11', 'OUT_FOR_DELIVERY', 'usr-suresh', 'usr-meera', 3), trip('t12', 'LOADING', 'usr-gone', null, 1)];
+        },
+        count: async () => 27,
+      },
+      tripStop: { findMany: async () => [] },
+    };
+    const order = {
+      orderId: 'o9', orderNo: 'ORD-2026-0099', invoiceNo: null, customerId: 'cust-002', customerName: 'Lulu Hypermarket', status: 'VERIFIED', priority: 'STANDARD',
+      paymentMode: 'CASH', grandTotal: new Prisma.Decimal(1500), amountReceived: new Prisma.Decimal(0), wantedBy: null, lineCount: 2, createdAt: new Date('2026-11-18T05:00:00.000Z'),
+    };
+    svc.orders = { pageOrders: async (...args: unknown[]) => { paged.push(args); return { items: [order], total: 41 }; } };
+    let named: unknown[] = [];
+    svc.staff = { namesOf: async (ids: unknown[]) => { named = ids; return new Map([['usr-suresh', 'Suresh Kumar'], ['usr-meera', 'Meera']]); } };
+
+    const out = await (svc as DispatchService).overrideOptions('CTL', await query({ page: '2', limit: '10', addablePage: '3', addableLimit: '5' }));
+    assert.deepStrictEqual(tripArgs.include._count, { select: { stops: { where: { status: { in: LIVE_STOP_STATUSES } } } } });
+    assert.deepStrictEqual(LIVE_STOP_STATUSES, ['PENDING', 'RECHECK', 'DELIVERED'], 'removed, moved and returned stops are not counted');
+    assert.deepStrictEqual([tripArgs.skip, tripArgs.take], [10, 10]);
+    assert.deepStrictEqual(paged[0].slice(4), [10, 5], 'the addable orders page on their own');
+    assert.deepStrictEqual(named, ['usr-suresh', 'usr-meera', 'usr-gone', null]);
+    assert.deepStrictEqual(
+      out.items.map((t) => [t.tripNumber, t.driverId, t.driverName, t.collectorName, t.stopCount, t.onRoad, t.goesThroughGate]),
+      [
+        ['TRIP-2026-0011', 'usr-suresh', 'Suresh Kumar', 'Meera', 3, true, false],
+        ['TRIP-2026-0012', 'usr-gone', null, null, 1, false, true],
+      ],
+    );
+    assert.deepStrictEqual(out.pagination, { totalItems: 27, totalPages: 3, currentPage: 2, limit: 10, hasNextPage: true, hasPrevPage: true });
+    assert.deepStrictEqual(out.addablePagination, { totalItems: 41, totalPages: 9, currentPage: 3, limit: 5, hasNextPage: true, hasPrevPage: true });
+    assert.strictEqual(out.addableTotal, 41);
+    assert.deepStrictEqual(out.addable.map((o) => [o.orderNo, o.collectable]), [['ORD-2026-0099', 1500]]);
+
+    // Without the addable keys the orders read as before: page 1, as many as the trips' limit
+    const plain = await (svc as DispatchService).overrideOptions('CTL', await query({ page: '1', limit: '100' }));
+    assert.deepStrictEqual(paged[1].slice(4), [0, 100]);
+    assert.deepStrictEqual(plain.addablePagination, { totalItems: 41, totalPages: 1, currentPage: 1, limit: 100, hasNextPage: false, hasPrevPage: false });
+    for (const bad of [{ addableLimit: '101' }, { addablePage: '0' }, { addableLimit: 'all' }, { limit: '101' }, { status: 'LOADING' }]) {
+      await assert.rejects(() => query(bad), HttpException, JSON.stringify(bad));
+    }
+  });
+
+  await check('every stopCount on screen counts only the stops still on the trip, by one rule: trip list, override-options, the driver\'s trips, the fleet board; nothing else reads that count', async () => {
+    const pipe = new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true });
+    const asked: any[] = [];
+    const svc = Object.create(DispatchService.prototype) as any;
+    svc.core = new TripCoreService({} as any, {} as any);
+    const row = (id: string, live: number) => ({
+      id, tripNumber: `TRIP-2026-00${id.slice(1)}`, companyId: 'CTL', status: 'OUT_FOR_DELIVERY', vehicleId: 'v1', vehicle: { regNumber: 'KL-01-AB-1234' }, driverId: 'usr-suresh', routeName: 'Pettah',
+      collectorId: null, _count: { stops: live }, loadCheckedAt: null, releasedAt: null, startedAt: null, closedAt: null, createdAt: new Date('2026-11-19T04:30:00.000Z'),
+    });
+    svc.prisma = {
+      deliveryTrip: { findMany: async (args: any) => { asked.push(args); return [row('t21', 2), row('t22', 0)]; }, count: async () => 2 },
+      tripStop: { findMany: async () => [] },
+    };
+    svc.staff = { namesOf: async () => new Map([['usr-suresh', 'Suresh Kumar']]) };
+    svc.orders = { pageOrders: async () => ({ items: [], total: 0 }) };
+    const list = await (svc as DispatchService).listTrips('CTL', (await pipe.transform({ status: 'OUT_FOR_DELIVERY' }, { type: 'query', metatype: ListTripsQueryDto })) as ListTripsQueryDto);
+    const live = { select: { stops: { where: { status: { in: ['PENDING', 'RECHECK', 'DELIVERED'] } } } } };
+    assert.deepStrictEqual(asked[0].include._count, live);
+    assert.deepStrictEqual(list.items.map((t) => [t.tripNumber, t.stopCount, t.driverName]), [['TRIP-2026-0021', 2, 'Suresh Kumar'], ['TRIP-2026-0022', 0, 'Suresh Kumar']]);
+    await (svc as DispatchService).overrideOptions('CTL', (await pipe.transform({}, { type: 'query', metatype: OverrideOptionsQueryDto })) as OverrideOptionsQueryDto);
+    assert.strictEqual(asked[1].include._count, asked[0].include._count, 'one rule, one definition');
+
+    // GET /driver/trips: the driver's own trips
+    const driverAsked: any[] = [];
+    const driver = Object.create(DriverService.prototype) as any;
+    driver.prisma = { deliveryTrip: { findMany: async (args: any) => { driverAsked.push(args); return [{ ...row('t23', 3), status: 'STAGED' }]; }, count: async () => 1 } };
+    const mine = await (driver as DriverService).myTrips({ ...SURESH, companies: ['CTL'] } as RequestUser, (await pipe.transform({}, { type: 'query', metatype: MyTripsQueryDto })) as MyTripsQueryDto);
+    assert.strictEqual(driverAsked[0].include._count, asked[0].include._count, 'GET /driver/trips');
+    assert.deepStrictEqual(mine.items.map((t) => [t.tripNumber, t.stopCount, t.canStart]), [['TRIP-2026-0023', 3, true]]);
+
+    // GET /fleet/board (and the vehicle in GET /fleet/vehicles/:id/locations, through the same include): each vehicle's activeTrip
+    const fleetAsked: any[] = [];
+    const fleet = Object.create(FleetService.prototype) as any;
+    const vehicle = {
+      id: 'v1', regNumber: 'KL-01-AB-1234', model: 'Tata Ace', status: 'ON_TRIP', currentOdometer: new Prisma.Decimal(100), currentYardId: 'y1', currentYard: { id: 'y1', name: 'Chackai Yard' },
+      trips: [{ id: 't24', tripNumber: 'TRIP-2026-0024', status: 'OUT_FOR_DELIVERY', driverId: 'usr-suresh', routeName: 'Pettah', _count: { stops: 4 }, takenFromYard: { name: 'Chackai Yard' }, yardMismatch: false }],
+      transfers: [],
+    };
+    fleet.prisma = {
+      vehicle: { findMany: async (args: any) => { fleetAsked.push(args); return [vehicle]; }, count: async () => 1 },
+      yard: { findMany: async () => [{ id: 'y1', name: 'Chackai Yard' }] },
+      deliveryTrip: { count: async () => 0 },
+      vehicleTransfer: { count: async () => 0 },
+    };
+    fleet.staff = { namesOf: async () => new Map([['usr-suresh', 'Suresh Kumar']]) };
+    const board = await (fleet as FleetService).board((await pipe.transform({}, { type: 'query', metatype: ListVehiclesQueryDto })) as ListVehiclesQueryDto);
+    assert.strictEqual(fleetAsked.length, 2, 'the whole board and its page');
+    for (const args of fleetAsked) assert.strictEqual(args.include.trips.include._count, asked[0].include._count, 'GET /fleet/board');
+    assert.strictEqual(fleet.vehicleInclude().trips.include._count, asked[0].include._count, 'GET /fleet/vehicles/:id/locations');
+    assert.deepStrictEqual([board.items[0].activeTrip?.stopCount, board.onRoad[0].activeTrip?.stopCount], [4, 4]);
+    assert.doesNotMatch(readFileSync(join(process.cwd(), 'src', 'modules', 'fleet', 'fleet.service.ts'), 'utf8'), /select: \{ stops: true \}/);
+    assert.doesNotMatch(readFileSync(join(process.cwd(), 'src', 'modules', 'driver', 'driver.service.ts'), 'utf8'), /select: \{ stops: true \}/);
+
+    // The stopCount figures are only shown: no close, release, cancel or progress rule reads a stop count from Prisma's _count
+    for (const file of ['dispatch/dispatch.service.ts', 'driver/driver.service.ts', 'fleet/fleet.service.ts', 'security/security.service.ts', 'trips/trip-core.service.ts']) {
+      const source = readFileSync(join(process.cwd(), 'src', 'modules', ...file.split('/')), 'utf8');
+      assert.doesNotMatch(source, /_count\.stops\s*(?:[<>=!]=?|===?)/, file);
+      assert.doesNotMatch(source, /stopCount\s*(?:[<>=!]=?|===?)/, file);
+    }
+  });
+
+  await check('trip detail stops carry the IRN and e-Way Bill number: the stop\'s own, else the order\'s for the same invoice; never another invoice\'s; null when neither has one', async () => {
+    const stops = [
+      { orderId: 'o1', invoiceNo: 'CW-1', irn: 'IRN-STOP', ewbNo: 'EWB-STOP' },
+      { orderId: 'o2', invoiceNo: 'CW-2', irn: null, ewbNo: null },
+      { orderId: 'o3', invoiceNo: 'CW-3', irn: null, ewbNo: null },
+      { orderId: 'o4', invoiceNo: null, irn: null, ewbNo: null },
+      { orderId: 'o5', invoiceNo: 'CW-5', irn: 'IRN-5', ewbNo: null },
+    ];
+    let asked: string[] = [];
+    const svc = Object.create(DispatchService.prototype) as any;
+    svc.orders = {
+      documentsOf: async (ids: string[]) => {
+        asked = ids;
+        return new Map([
+          ['o2', { invoiceNo: 'CW-2', irn: 'IRN-LATE', ewbNo: 'EWB-LATE' }],
+          ['o3', { invoiceNo: 'CW-9', irn: 'IRN-OTHER', ewbNo: 'EWB-OTHER' }],
+          ['o5', { invoiceNo: 'CW-5', irn: 'IRN-5', ewbNo: null }],
+        ]);
+      },
+    };
+    const out = await (svc as DispatchService).withDocuments(stops);
+    assert.deepStrictEqual(asked, ['o2', 'o3', 'o5'], 'only invoiced stops missing a number are looked up');
+    assert.deepStrictEqual(out.map((s) => [s.orderId, s.irn, s.ewbNo]), [
+      ['o1', 'IRN-STOP', 'EWB-STOP'],
+      ['o2', 'IRN-LATE', 'EWB-LATE'],
+      ['o3', null, null],
+      ['o4', null, null],
+      ['o5', 'IRN-5', null],
+    ]);
+    asked = [];
+    await (svc as DispatchService).withDocuments([stops[0], stops[3]]);
+    assert.deepStrictEqual(asked, [], 'nothing missing, nothing read');
+
+    // GET /dispatch/trips/:id: the stops with their documents, and the names as before
+    svc.core = { findCompanyTripOrThrow: async () => ({}), toTripView: () => ({ tripId: 't1', driverId: 'usr-suresh', collectorId: null, securityId: null, loadCheckedBy: null, releasedBy: null, stops }) };
+    svc.staff = { namesOf: async () => new Map([['usr-suresh', 'Suresh Kumar']]) };
+    // The compliance reader off (COMPLIANCE_READ_DATABASE_URL unset): the e-Way Bill need reads null and nothing else changes
+    svc.complianceView = { enabled: false };
+    const view = await (svc as DispatchService).getTrip('t1', 'CTL');
+    assert.strictEqual(view.driverName, 'Suresh Kumar');
+    assert.deepStrictEqual(view.stops.map((s) => s.irn), ['IRN-STOP', 'IRN-LATE', null, null, 'IRN-5']);
+    assert.ok(view.stops.every((s) => s.ewayBillNeeded === null && s.ewayStatus === null));
+
+    // The reader: v_dispatch_orders by id, an empty number reads as null, and an outage reads as nothing known
+    const reader = Object.create(OrderReaderService.prototype) as any;
+    reader.pool = {
+      query: async (sql: string, params: unknown[]) => {
+        assert.match(sql, /einvoice->>'irn' AS irn, eway_bill->>'ewbNo' AS ewb_no\s+FROM v_dispatch_orders WHERE order_id = ANY\(\$1::text\[\]\)/);
+        assert.deepStrictEqual(params, [['o1', 'o2']]);
+        return { rows: [{ order_id: 'o1', invoice_no: 'CW-1', irn: 'IRN', ewb_no: '' }] };
+      },
+    };
+    const documents = await (reader as OrderReaderService).documentsOf(['o1', 'o2', 'o1']);
+    assert.deepStrictEqual([...documents], [['o1', { invoiceNo: 'CW-1', irn: 'IRN', ewbNo: null }]]);
+    reader.pool = { query: async () => { throw new Error('connection refused'); } };
+    assert.strictEqual((await withLogs(() => (reader as OrderReaderService).documentsOf(['o1']))).size, 0);
+  });
+
+  await check('the e-Way Bill need on trip stops: by the book\'s threshold before the invoice, by compliance\'s standing invoice after; null with the reader off, unreachable or holding nothing', async () => {
+    // Off: COMPLIANCE_READ_DATABASE_URL unset (or blank) starts the service with one line saying so, and the flag reads null
+    for (const unset of [undefined, '  ']) {
+      const lines: string[] = [];
+      const off = await withLogs(() => new ComplianceReaderService({ get: (key: string, fallback?: string) => (key === 'COMPLIANCE_READ_DATABASE_URL' ? unset : fallback) } as any), lines);
+      assert.strictEqual(off.enabled, false);
+      assert.deepStrictEqual(lines, ['COMPLIANCE_READ_DATABASE_URL is not set: the e-Way Bill need on trip stops is off (ewayBillNeeded and ewayStatus read null)']);
+      assert.strictEqual(await off.ewayThreshold('CTL'), null);
+      assert.strictEqual((await off.liveDocuments('CTL', ['o1'])).size, 0);
+      await off.onModuleDestroy();
+    }
+    const on = await withLogs(() => new ComplianceReaderService({ get: (key: string, fallback?: string) => (key === 'COMPLIANCE_READ_DATABASE_URL' ? 'postgresql://choice_compliance_reader:x@localhost:5432/choice_compliance_db' : fallback) } as any));
+    assert.strictEqual(on.enabled, true, 'a pool is made, and connects only when read');
+    await on.onModuleDestroy();
+
+    // On: the threshold from v_system_settings, the standing invoices from v_live_order_documents
+    const queries: Array<[string, unknown[]]> = [];
+    let threshold: Array<{ eway_threshold: string }> = [{ eway_threshold: '50000.00' }];
+    const reader = Object.create(ComplianceReaderService.prototype) as any;
+    reader.pool = {
+      query: async (sql: string, params: unknown[]) => {
+        queries.push([sql.replace(/\s+/g, ' ').trim(), params]);
+        if (sql.includes('v_system_settings')) return { rows: threshold };
+        return {
+          rows: [
+            { order_id: 'o3', doc_no: 'CW-3', einvoice_status: 'GENERATED', eway_status: 'ACTIVE' },
+            { order_id: 'o4', doc_no: 'CW-4', einvoice_status: 'NOT_APPLICABLE', eway_status: null },
+            { order_id: 'o5', doc_no: 'CW-9', einvoice_status: 'GENERATED', eway_status: 'ACTIVE' },
+          ],
+        };
+      },
+    };
+    const svc = Object.create(DispatchService.prototype) as any;
+    svc.complianceView = reader;
+    const stops = [
+      { orderId: 'o1', invoiceNo: null, grandTotal: 60000 },
+      { orderId: 'o2', invoiceNo: null, grandTotal: 50000 },
+      { orderId: 'o3', invoiceNo: 'CW-3', grandTotal: 70000 },
+      { orderId: 'o4', invoiceNo: 'CW-4', grandTotal: 1200 },
+      { orderId: 'o5', invoiceNo: 'CW-5', grandTotal: 80000 },
+      { orderId: 'o6', invoiceNo: 'CW-6', grandTotal: 90000 },
+    ];
+    const need = async () => (await (svc as DispatchService).withEwayBill('CTL', stops)).map((s) => [s.orderId, s.ewayBillNeeded, s.ewayStatus]);
+    assert.deepStrictEqual(await need(), [
+      ['o1', true, null], // above the threshold, not yet invoiced
+      ['o2', false, null], // at the threshold is not above it
+      ['o3', true, 'ACTIVE'],
+      ['o4', false, null], // invoiced, no e-Way Bill row
+      ['o5', null, null], // the order's standing invoice is another number
+      ['o6', null, null], // no standing invoice (cancelled) or not known to compliance
+    ]);
+    assert.deepStrictEqual(queries, [
+      ['SELECT eway_threshold FROM v_system_settings WHERE company_id = $1', ['CTL']],
+      ['SELECT order_id, doc_no, einvoice_status, eway_status FROM v_live_order_documents WHERE company_id = $1 AND order_id = ANY($2::text[])', ['CTL', ['o3', 'o4', 'o5', 'o6']]],
+    ]);
+    // A book with no settings row in compliance: not yet invoiced reads null; a stop already invoiced still reads its invoice
+    threshold = [];
+    assert.deepStrictEqual((await need()).slice(0, 3), [['o1', null, null], ['o2', null, null], ['o3', true, 'ACTIVE']]);
+    // Only invoiced stops: the threshold is not read
+    queries.length = 0;
+    await (svc as DispatchService).withEwayBill('CTL', stops.slice(2, 4));
+    assert.deepStrictEqual(queries.map(([sql]) => sql.includes('v_live_order_documents')), [true]);
+    // Unreachable: every stop reads null, and the trip still answers
+    reader.pool = { query: async () => { throw new Error('connection refused'); } };
+    assert.ok((await withLogs(need)).every(([, needed, status]) => needed === null && status === null));
+
+    // GET /dispatch/trips/:id carries both on each stop, beside the IRN and e-Way Bill number
+    reader.pool = { query: async (sql: string) => ({ rows: sql.includes('v_system_settings') ? [{ eway_threshold: '0' }] : [{ order_id: 'o3', doc_no: 'CW-3', einvoice_status: 'GENERATED', eway_status: 'PART_A' }] }) };
+    svc.orders = { documentsOf: async () => new Map() };
+    svc.staff = { namesOf: async () => new Map() };
+    const tripStops = [
+      { orderId: 'o1', invoiceNo: null, grandTotal: 10, irn: null, ewbNo: null },
+      { orderId: 'o3', invoiceNo: 'CW-3', grandTotal: 70000, irn: 'IRN-3', ewbNo: 'EWB-3' },
+    ];
+    svc.core = { findCompanyTripOrThrow: async () => ({}), toTripView: () => ({ tripId: 't1', companyId: 'CTL', driverId: 'usr-suresh', collectorId: null, securityId: null, loadCheckedBy: null, releasedBy: null, stops: tripStops }) };
+    const view = await (svc as DispatchService).getTrip('t1', 'CTL');
+    assert.deepStrictEqual(view.stops.map((s) => [s.orderId, s.irn, s.ewbNo, s.ewayBillNeeded, s.ewayStatus]), [
+      ['o1', null, null, true, null],
+      ['o3', 'IRN-3', 'EWB-3', true, 'PART_A'],
+    ]);
+
+    // The variable is a reader URL like the others: production refuses its sample password, and .env.example names it
+    const env = readFileSync(join(process.cwd(), '.env.example'), 'utf8');
+    assert.match(env, /^COMPLIANCE_READ_DATABASE_URL="postgresql:\/\/choice_compliance_reader:change-me-compliance-reader@localhost:5432\/choice_compliance_db"\r?$/m);
+    assert.match(readFileSync(join(process.cwd(), 'src', 'common', 'utils', 'required-secrets.util.ts'), 'utf8'), /name\.endsWith\('_READ_DATABASE_URL'\) && SAMPLE_VALUE\.test/);
+  });
+
+  await check('trip events carry the trip\'s driver: assigned, released, started, stop added and stop moved; a driver handover publishes trip_driver_changed with the live stops\' orders', async () => {
+    assert.strictEqual(KAFKA_EVENTS.TRIP_DRIVER_CHANGED, 'choice.logistics.trip_driver_changed');
+    const events: Array<{ type: string; key: string; payload: any }> = [];
+    const publish = async (_tx: unknown, type: string, key: string, payload: any) => void events.push({ type, key, payload });
+    const audit = async () => undefined;
+    const vehicle = { id: 'v1', regNumber: 'KL-01-AB-1234' };
+    const svc = Object.create(DispatchService.prototype) as any;
+    svc.staff = { namesOf: async () => new Map() };
+
+    // Assigned and released: the trip's driver at that moment
+    svc.core = { publish };
+    const stopRow = { orderId: 'o1', orderNo: 'ORD-1', customerId: 'c1', invoiceNo: 'CW-1', grandTotal: new Prisma.Decimal(100), extraCharges: new Prisma.Decimal(0), isInterState: false, priority: 1, paymentMode: 'CASH', einvoice: null, ewayBill: null };
+    await svc.publishAssigned({}, { id: 't1', tripNumber: 'TRIP-2026-0001', driverId: 'usr-suresh', vehicle, stops: [stopRow] }, ['o1'], ANJALI.id);
+    await svc.publishReleased({}, { id: 't1', tripNumber: 'TRIP-2026-0001', driverId: 'usr-suresh', vehicle }, [stopRow], ANJALI.id, new Date(), new Set());
+    assert.deepStrictEqual(events.map((e) => [e.type, e.payload.driverId]), [[KAFKA_EVENTS.TRIP_ASSIGNED, 'usr-suresh'], [KAFKA_EVENTS.TRIP_RELEASED, 'usr-suresh']]);
+
+    // Stop moved: the driver of the trip it moved to; the payload otherwise as before
+    events.length = 0;
+    const onRoad = { id: 's1', tripId: 't1', orderId: 'o1', orderNo: 'ORD-1', status: 'PENDING', priority: 1, lines: [], einvoice: null, ewayBill: null, extraCharges: new Prisma.Decimal(0), trip: { tripNumber: 'TRIP-2026-0001', companyId: 'CTL', status: 'OUT_FOR_DELIVERY', vehicle } };
+    const target = { id: 't2', tripNumber: 'TRIP-2026-0002', companyId: 'CTL', status: 'LOADING', driverId: 'usr-rajesh', stops: [], vehicle: { id: 'v2', regNumber: 'KL-01-CD-5678' } };
+    svc.core = { publish, audit, requireReason: (r: string) => r, findLiveStop: async () => onRoad, assertStopInCompany: () => undefined, findCompanyTripOrThrow: async () => target };
+    const tx = { tripStop: { update: async () => undefined, findUnique: async () => null, create: async () => undefined }, tripOverrideLog: { create: async () => undefined } };
+    svc.prisma = { $transaction: async (run: any) => run(tx) };
+    await (svc as DispatchService).moveStop({ id: ARUN.id, role: 'ADMIN' }, 'token', 'o1', 'CTL', { toTripId: 't2', reason: 'Closer route' });
+    assert.deepStrictEqual(events.map((e) => [e.type, e.key]), [[KAFKA_EVENTS.STOP_MOVED, 't1']]);
+    assert.deepStrictEqual(Object.keys(events[0].payload), ['orderId', 'fromTripId', 'toTripId', 'toTripNumber', 'toTripStatus', 'priority', 'reason', 'by', 'driverId']);
+    assert.strictEqual(events[0].payload.driverId, 'usr-rajesh');
+
+    // Stop added on the road: released on that trip (trip_released) and stop_added, both with its driver
+    events.length = 0;
+    const trip = { id: 't3', tripNumber: 'TRIP-2026-0003', companyId: 'CTL', status: 'OUT_FOR_DELIVERY', driverId: 'usr-biju', stops: [], vehicle };
+    svc.core = { publish, audit, requireReason: (r: string) => r, findCompanyTripOrThrow: async () => trip };
+    const data = { orderId: 'o7', orderNo: 'ORD-7', customerId: 'c7', customerName: 'Lulu', invoiceNo: null, extraCharges: new Prisma.Decimal(0), grandTotal: new Prisma.Decimal(500), lines: { create: [] } };
+    svc.assembler = { assemble: async () => [{ data, order: { grandTotal: new Prisma.Decimal(500) } }] };
+    svc.minting = { mintForStop: async () => ({ stopId: '', orderId: 'o7', invoiceNo: 'CW-7', irn: null, ewbNo: null, einvoice: null, ewayBill: null, reused: false, partB: null }) };
+    const created = { ...stopRow, id: 's7', orderId: 'o7', orderNo: 'ORD-7', customerName: 'Lulu', invoiceNo: 'CW-7', status: 'PENDING' };
+    svc.prisma = { $transaction: async (run: any) => run({ tripStop: { deleteMany: async () => undefined, create: async () => created }, tripOverrideLog: { create: async () => undefined } }) };
+    await (svc as DispatchService).addStop({ id: ARUN.id, role: 'ADMIN' }, 'token', 't3', 'CTL', { orderId: 'o7', reason: 'Urgent' });
+    assert.deepStrictEqual(events.map((e) => [e.type, e.payload.driverId]), [[KAFKA_EVENTS.TRIP_RELEASED, 'usr-biju'], [KAFKA_EVENTS.STOP_ADDED, 'usr-biju']]);
+    assert.deepStrictEqual(Object.keys(events[1].payload), ['tripId', 'tripNumber', 'tripStatus', 'orderId', 'priority', 'reason', 'by', 'driverId']);
+
+    // Started: the trip's driver (assertDriver has made sure the caller is that driver)
+    const driverSource = readFileSync(join(process.cwd(), 'src', 'modules', 'driver', 'driver.service.ts'), 'utf8');
+    assert.match(driverSource, /KAFKA_EVENTS\.TRIP_STARTED, trip\.id, \{[^}]*driverId: trip\.driverId,/);
+
+    // The driver handover, the one path that changes a trip's driver: trip_duty_moved as before, then trip_driver_changed
+    events.length = 0;
+    let stopQuery: any;
+    let current: any = { id: 't4', tripNumber: 'TRIP-2026-0004', companyId: 'CTL', status: 'STAGED', driverId: 'usr-suresh', stops: [] };
+    svc.core = { publish, findCompanyTripOrThrow: async () => current, assertTripStatus: () => undefined, assertFree: async () => undefined };
+    svc.dutyMoves = { assertBackedByHandover: async () => undefined };
+    svc.prisma = {
+      $transaction: async (run: any) =>
+        run({
+          deliveryTrip: { updateMany: async () => ({ count: 1 }) },
+          tripStop: { findMany: async (args: any) => { stopQuery = args; return [{ orderId: 'o1' }, { orderId: 'o2' }]; } },
+        }),
+    };
+    const move = { fromUserId: 'usr-suresh', toUserId: 'usr-rajesh', handoverId: 'h1' };
+    assert.deepStrictEqual(await (svc as DispatchService).moveDriver(person('usr-rajesh', [PERMISSIONS.STAFF_HANDOVER]), 't4', 'CTL', move), { tripId: 't4', tripNumber: 'TRIP-2026-0004', driverId: 'usr-rajesh' });
+    assert.deepStrictEqual(events.map((e) => [e.type, e.key]), [[KAFKA_EVENTS.TRIP_DUTY_MOVED, 't4'], [KAFKA_EVENTS.TRIP_DRIVER_CHANGED, 't4']]);
+    assert.deepStrictEqual(events[0].payload, { tripId: 't4', duty: 'TRIP', fromUserId: 'usr-suresh', toUserId: 'usr-rajesh', handoverId: 'h1', by: 'usr-rajesh' });
+    assert.deepStrictEqual(events[1].payload, { tripId: 't4', driverId: 'usr-rajesh', orderIds: ['o1', 'o2'] });
+    assert.deepStrictEqual(stopQuery.where, { tripId: 't4', status: { in: LIVE_STOP_STATUSES } });
+    // A retry after the move changes nothing and announces nothing
+    events.length = 0;
+    current = { ...current, driverId: 'usr-rajesh' };
+    await (svc as DispatchService).moveDriver(person('usr-rajesh', [PERMISSIONS.STAFF_HANDOVER]), 't4', 'CTL', move);
+    assert.strictEqual(events.length, 0);
+    // No other code writes a trip's driver: creating the trip sets it, and moveDriver's update is the only change after
+    const writers: string[] = [];
+    for (const dir of ['dispatch', 'driver', 'fleet', 'security', 'trips', 'documents']) {
+      for (const file of readdirSync(join(process.cwd(), 'src', 'modules', dir)).filter((f) => f.endsWith('.ts'))) {
+        const source = readFileSync(join(process.cwd(), 'src', 'modules', dir, file), 'utf8');
+        for (const call of source.match(/deliveryTrip\.(?:update|updateMany|upsert)\(\{[\s\S]*?\}\)/g) ?? []) {
+          if (/data: \{[^}]*driverId/.test(call)) writers.push(`${dir}/${file}`);
+        }
+        assert.doesNotMatch(source, /moveStatus\([^;]*driverId/, `${dir}/${file}`);
+        assert.doesNotMatch(source, /UPDATE\s+"?delivery_trips"?/i, `${dir}/${file}`);
+      }
+    }
+    assert.deepStrictEqual(writers, ['dispatch/dispatch.service.ts']);
+  });
+
+  // --- Release identity and deployment scripts
+
+  await check('the version is APP_VERSION, which the image build sets from the tag; dev without it; Swagger shows the same and the health routes none', () => {
+    const file = require.resolve('../src/common/constants/service.constant');
+    const versionWith = (value: string | undefined): string => {
+      const before = process.env.APP_VERSION;
+      if (value === undefined) delete process.env.APP_VERSION;
+      else process.env.APP_VERSION = value;
+      delete require.cache[file];
+      try {
+        return require(file).SERVICE_METADATA.version;
+      } finally {
+        if (before === undefined) delete process.env.APP_VERSION;
+        else process.env.APP_VERSION = before;
+        delete require.cache[file];
+      }
+    };
+    assert.strictEqual(versionWith(' 0.0.4 '), '0.0.4');
+    assert.strictEqual(versionWith(undefined), 'dev');
+    assert.strictEqual(versionWith('  '), 'dev');
+    const read = (...parts: string[]) => readFileSync(join(process.cwd(), ...parts), 'utf8').replace(/\r\n/g, '\n');
+    const main = read('src', 'main.ts');
+    assert.match(main, /\.setVersion\(SERVICE_METADATA\.version\)/);
+    assert.doesNotMatch(main, /0\.0\.1/);
+    assert.match(read('Dockerfile'), /\nFROM node:26-alpine AS runner\n[\s\S]*\nUSER node\nARG APP_VERSION=dev\nENV APP_VERSION=\$\{APP_VERSION\}\n/);
+    assert.match(read('.github', 'workflows', 'publish-image.yml'), /- name: Build and push\n[\s\S]*build-args: \|\n\s+APP_VERSION=\$\{\{ steps\.meta\.outputs\.version \}\}\n/);
+    assert.doesNotMatch(read('src', 'modules', 'health', 'health.controller.ts'), /SERVICE_METADATA\.version/);
+  });
+
+  await check('db:reader-password signs in as the reader first and changes nothing when that works; otherwise it alters the role, printing only error codes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'reader-password-'));
+    const fake = join(dir, 'fake-pg.js');
+    writeFileSync(fake, FAKE_PG);
+    const owner = 'postgresql://choice_user:owner-secret-value@localhost:5432/choice_logistics_db?schema=public';
+    const run = (env: Record<string, string>, args: string[]) => {
+      const res = spawnSync(process.execPath, ['--require', fake, 'scripts/set-reader-password.js', ...args], {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH ?? '', LOGISTICS_DATABASE_URL: owner, ...env },
+      });
+      return { status: res.status, out: `${res.stdout}${res.stderr}`.trim().split('\n') };
+    };
+    try {
+      const sample = 'change-me-logistics-reader';
+      // Already right: one sign-in as the reader on the owner's host, port and database, SELECT 1, no ALTER ROLE
+      const same = run({ FAKE_PG_PROBE: 'ok', FAKE_PG_EXPECT: sample }, ['--local']);
+      assert.deepStrictEqual(same, {
+        status: 0,
+        out: [
+          'connect choice_logistics_reader@localhost:5432/choice_logistics_db?schema=public with the reader password',
+          'query SELECT 1',
+          'choice_logistics_reader already signs in with this password: nothing to change.',
+        ],
+      });
+      // Not yet: only the error code is printed, then the owner alters the role as before
+      const set = run({ FAKE_PG_PROBE: '28P01', FAKE_PG_EXPECT: sample }, ['--local']);
+      assert.deepStrictEqual(set, {
+        status: 0,
+        out: [
+          'connect choice_logistics_reader@localhost:5432/choice_logistics_db?schema=public with the reader password',
+          'choice_logistics_reader does not sign in with this password (28P01): setting it.',
+          'connect choice_user@localhost:5432/choice_logistics_db?schema=public with another password',
+          'query ALTER ROLE',
+          'Password set for choice_logistics_reader.',
+        ],
+      });
+      // A deployment password with URL characters reaches the probe whole
+      const strong = 'p@ss:w/rd#Strong?42%x';
+      const deployed = run({ FAKE_PG_PROBE: 'ok', FAKE_PG_EXPECT: strong, READER_ROLE_PASSWORD: strong }, []);
+      assert.strictEqual(deployed.status, 0);
+      assert.match(deployed.out[0], /with the reader password$/);
+      for (const r of [same, set, deployed]) {
+        const text = r.out.join('\n');
+        for (const secret of [sample, strong, 'owner-secret-value', 'password authentication failed']) assert.ok(!text.includes(secret), `printed: ${secret}`);
+      }
+      // --local still refuses a server that is not this machine, before any sign-in
+      const remote = run({ LOGISTICS_DATABASE_URL: 'postgresql://choice_user:x@db.internal:5432/choice_logistics_db', FAKE_PG_PROBE: 'ok' }, ['--local']);
+      assert.deepStrictEqual(remote, { status: 1, out: ['Refusing --local on db.internal: the sample password is public. Set READER_ROLE_PASSWORD instead.'] });
+      assert.strictEqual(run({ FAKE_PG_PROBE: 'ok', READER_ROLE_PASSWORD: 'short' }, []).status, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // --- The vehicle master (vehicles.service.ts)
+
+  await check('a registration is written one way: KL-01-AB-1234, the Bharat series, padded numbers; anything else is refused', () => {
+    assert.strictEqual(normaliseRegNumber('kl 01 ab 1234'), 'KL-01-AB-1234');
+    assert.strictEqual(normaliseRegNumber('KL-1-A-23'), 'KL-01-A-0023');
+    assert.strictEqual(normaliseRegNumber('kl07 1234'), 'KL-07-1234');
+    assert.strictEqual(normaliseRegNumber('22 bh 1234 ab'), '22-BH-1234-AB');
+    for (const seeded of ['KL-01-BR-7567', 'KL-01-CD-2231', 'KL-22-AF-9087', 'KL-01-AZ-4410']) assert.strictEqual(normaliseRegNumber(seeded), seeded);
+    for (const bad of ['', 'TRUCK', 'K1-01-AB-1234', 'KL-01-ABCD-1234', 'KL-001-AB-1234', 'KL-01-AB-12345']) assert.strictEqual(normaliseRegNumber(bad), null, bad);
+  });
+
+  await check('logistics:vehicle_manage guards every vehicle write; the reads keep the fleet\'s own; the MD (fleet_manage) cannot write', () => {
+    const writes = ['createVehicle', 'updateVehicle', 'retireVehicle', 'reinstateVehicle', 'startMaintenance', 'endMaintenance', 'addVehicleDocument', 'updateVehicleDocument', 'removeVehicleDocument'];
+    for (const method of writes) {
+      assert.deepStrictEqual(Reflect.getMetadata(PERMISSIONS_KEY, (FleetController.prototype as any)[method]), [PERMISSIONS.VEHICLE_MANAGE], method);
+    }
+    for (const method of ['vehicle', 'maintenanceHistory', 'vehicleDocuments', 'expiringDocuments']) {
+      assert.deepStrictEqual(Reflect.getMetadata(PERMISSIONS_KEY, (FleetController.prototype as any)[method]), [PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.FLEET_MANAGE], method);
+    }
+    const guard = new PermissionsGuard(new Reflector());
+    const as = (user: RequestUser, method: string) =>
+      guard.canActivate({ getHandler: () => (FleetController.prototype as any)[method], getClass: () => FleetController, switchToHttp: () => ({ getRequest: () => ({ user }) }) } as unknown as ExecutionContext);
+    const MOHAN = person('usr-mohan', [PERMISSIONS.FLEET_MANAGE]);
+    assert.strictEqual(as(MOHAN, 'vehicle'), true);
+    assert.throws(() => as(MOHAN, 'createVehicle'), ForbiddenException);
+    assert.strictEqual(as(ARUN, 'retireVehicle'), true);
+  });
+
+  await check('papers in force: the latest validity of each kind counts, the first to run out comes first, run-out ones are marked', () => {
+    const d = (s: string) => new Date(`${s}T00:00:00.000Z`);
+    const rows = [
+      { id: 'a', vehicleId: 'v1', kind: 'INSURANCE' as const, number: 'OLD', validUntil: d('2026-01-31') },
+      { id: 'b', vehicleId: 'v1', kind: 'INSURANCE' as const, number: 'NEW', validUntil: d('2027-01-31') },
+      { id: 'c', vehicleId: 'v1', kind: 'PUC' as const, number: 'P1', validUntil: d('2026-11-10') },
+      { id: 'e', vehicleId: 'v2', kind: 'FITNESS' as const, number: 'F1', validUntil: d('2026-12-01') },
+    ];
+    const papers = papersInForce(rows, '2026-11-18');
+    assert.deepStrictEqual(papers.get('v1')!.map((p) => [p.kind, p.number, p.expired]), [['PUC', 'P1', true], ['INSURANCE', 'NEW', false]]);
+    assert.strictEqual(nextPaperDue(papers.get('v2'))!.validUntil, '2026-12-01');
+    assert.strictEqual(nextPaperDue(undefined), null);
+  });
+
+  await check('retiring or servicing a vehicle on a trip is refused behind its row lock; a hired vehicle needs its owner', async () => {
+    const vehicle = { id: 'v1', regNumber: 'KL-01-AB-1234', active: true, status: 'AVAILABLE', currentOdometer: new Prisma.Decimal(100) };
+    const svc = Object.create(VehicleService.prototype) as any;
+    svc.prisma = { vehicle: { findUnique: async () => vehicle }, $transaction: async (run: any) => run({}) };
+    svc.core = { assertFree: async () => { throw new ConflictException({ error: 'VEHICLE_BUSY', message: 'KL-01-AB-1234 is already on an open trip (TRIP-2026-0001).' }); } };
+    await refuses(() => svc.retire({ id: ARUN.id, role: 'ADMIN' }, 'v1', { reason: 'Sold' }), 409, 'VEHICLE_BUSY');
+    await refuses(() => svc.startMaintenance({ id: ARUN.id, role: 'ADMIN' }, 'v1', { reason: 'Brakes' }), 409, 'VEHICLE_BUSY');
+    await refuses(() => svc.retire({ id: ARUN.id, role: 'ADMIN' }, 'v1', { reason: '  ' }), 422, 'REASON_REQUIRED');
+    assert.throws(() => svc.fields({ regNumber: 'KL01AB1234', model: 'Tata Ace', payloadCapacity: 750, ownership: 'HIRED', ownerName: ' ' }), (err: HttpException) => codeOf(err) === 'OWNER_NAME_REQUIRED');
+    assert.throws(() => svc.fields({ regNumber: 'not a plate', model: 'Tata Ace', payloadCapacity: 750, ownership: 'OWN' }), (err: HttpException) => codeOf(err) === 'REG_NUMBER_INVALID');
+    assert.deepStrictEqual(svc.fields({ regNumber: 'kl01ab1234', model: ' Tata Ace ', payloadCapacity: 750, ownership: 'OWN', ownerName: 'ignored' }), {
+      regNumber: 'KL-01-AB-1234', model: 'Tata Ace', payloadCapacity: 750, ownership: 'OWN', ownerName: null, fuelType: null,
+    });
+  });
+
+  await check('retired vehicles leave the board, dispatch and transfers; a retired vehicle cannot take a trip', () => {
+    const fleet = readFileSync(join(process.cwd(), 'src', 'modules', 'fleet', 'fleet.service.ts'), 'utf8');
+    assert.match(fleet, /where: \{ active: true \},\s*select:/, 'transfer list');
+    assert.match(fleet, /findMany\(\{ where: \{ active: true \}, include: this\.vehicleInclude\(\)/, 'board');
+    const dispatch = readFileSync(join(process.cwd(), 'src', 'modules', 'dispatch', 'dispatch.service.ts'), 'utf8');
+    assert.match(dispatch, /vehicle\.findMany\(\{ where: \{ active: true \}, include: \{ currentYard: true \}/, 'assign dialog');
+    assert.match(dispatch, /if \(!vehicle\.active\) \{\s*throw new ConflictException\(\{ error: ERROR_CODES\.VEHICLE_RETIRED/);
+  });
+
+  await check('a workshop return date and a paper\'s dates must be real days: 30 February, day 32 and month 13 are a 400, not stored as another day or a 500', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+    const body = (metatype: any, value: object) => pipe.transform(value, { type: 'body', metatype });
+    const refused = async (metatype: any, value: object, field: string) => {
+      try {
+        await body(metatype, value);
+      } catch (err: any) {
+        assert.strictEqual(err.getStatus(), 400);
+        assert.ok((err.getResponse().message as string[]).some((m) => m.startsWith(`${field} must be a real date`)), JSON.stringify(err.getResponse()));
+        return;
+      }
+      assert.fail(`${JSON.stringify(value)} was accepted`);
+    };
+    for (const bad of ['2026-02-30', '2026-01-32', '2026-13-01', '2026-00-10', '2026-2-3', '30-02-2026']) {
+      await refused(StartMaintenanceDto, { reason: 'Brakes', expectedBackOn: bad }, 'expectedBackOn');
+      await refused(VehicleDocumentDto, { kind: 'INSURANCE', number: 'P-1', validUntil: bad }, 'validUntil');
+      await refused(VehicleDocumentDto, { kind: 'INSURANCE', number: 'P-1', validFrom: bad, validUntil: '2027-01-31' }, 'validFrom');
+      await refused(UpdateVehicleDocumentDto, { number: 'P-1', validUntil: bad }, 'validUntil');
+      await refused(UpdateVehicleDocumentDto, { number: 'P-1', validFrom: bad, validUntil: '2027-01-31' }, 'validFrom');
+    }
+    // Real days pass, a leap day included; the optional dates may be left out
+    assert.strictEqual((await body(StartMaintenanceDto, { reason: 'Brakes', expectedBackOn: '2028-02-29' })).expectedBackOn, '2028-02-29');
+    assert.strictEqual((await body(StartMaintenanceDto, { reason: 'Brakes' })).expectedBackOn, undefined);
+    assert.strictEqual((await body(VehicleDocumentDto, { kind: 'INSURANCE', number: 'P-1', validFrom: '2026-02-28', validUntil: '2026-12-31' })).validUntil, '2026-12-31');
+    assert.strictEqual((await body(UpdateVehicleDocumentDto, { number: 'P-1', validUntil: '2027-01-31' })).validUntil, '2027-01-31');
+    await refused(UpdateVehicleDocumentDto, { number: 'P-1' }, 'validUntil');
   });
 
   const failed = results.filter((r) => !r.ok);

@@ -71,7 +71,7 @@ async function bootstrap() {
     const config = new DocumentBuilder()
       .setTitle('Choice ERP: Logistics & Dispatch Service')
       .setDescription('Dispatch staging, security gate load check, trip release, driver run-sheet, POD & collections, fleet and yard APIs')
-      .setVersion('0.0.1')
+      .setVersion(SERVICE_METADATA.version)
       .addBearerAuth()
       .addCookieAuth('access_token')
       .build();
@@ -80,7 +80,7 @@ async function bootstrap() {
   }
 
   await app.listen(port, '0.0.0.0');
-  logger.log(`🚀 logistics-dispatch-service running on port ${port} [Fastify Engine]`);
+  logger.log(`logistics-dispatch-service running on port ${port} [Fastify Engine]`);
 }
 
 bootstrap().catch((err: Error) => {

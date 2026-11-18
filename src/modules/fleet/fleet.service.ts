@@ -2,7 +2,7 @@ import { BadRequestException, Injectable, NotFoundException, ConflictException, 
 import { Prisma, TripStatus, VehicleEventType, VehicleStatus } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
-import { TripCoreService } from '../trips/trip-core.service';
+import { LIVE_STOP_COUNT, TripCoreService } from '../trips/trip-core.service';
 import { ListVehiclesQueryDto, ListYardsQueryDto, VehicleHistoryQueryDto, CreateYardDto, RenameYardDto, RelocateVehicleDto } from './dto/fleet.dto';
 import { dateRange, orderByStable, searchAcross } from '../../common/dto/list-query';
 import { Actor } from '../dispatch/dispatch.service';
@@ -11,6 +11,8 @@ import { cursorPage, decodeCursor } from '../../common/dto/cursor';
 import { CursorPaginationQueryDto } from '../../common/dto/cursor-query.dto';
 import { ACTIVE_TRIP_STATUSES, ERROR_CODES, VEHICLE_STATE_LABEL, VehicleState } from '../../common/constants/business.constants';
 import { toNumber } from '../../common/utils/money.util';
+import { countOf } from '../../common/utils/plural.util';
+import { nextPaperDue, readPapersInForce } from './vehicle-papers';
 
 const NO_YARD = 'No yard recorded';
 const BOARD_LIMIT = 500;
@@ -54,6 +56,8 @@ export class FleetService {
       this.prisma.vehicle.findMany({ where, include: { currentYard: true }, skip: query.skip, take: query.limit, orderBy: orderByStable(query.sortBy, query.sortOrder) }),
       this.prisma.vehicle.count({ where }),
     ]);
+    // The page's papers in force, for "next paper due" on each row
+    const papers = await readPapersInForce(this.prisma, vehicles.map((v) => v.id));
     const items = vehicles.map((v) => ({
       id: v.id,
       regNumber: v.regNumber,
@@ -63,8 +67,50 @@ export class FleetService {
       status: v.status,
       currentYardId: v.currentYardId,
       yardName: v.currentYard?.name ?? null,
+      active: v.active,
+      retiredAt: v.retiredAt?.toISOString() ?? null,
+      ownership: v.ownership,
+      ownerName: v.ownerName,
+      fuelType: v.fuelType,
+      nextPaperDue: nextPaperDue(papers.get(v.id)),
     }));
     return buildPaginatedResponse(items, total, query.page, query.limit);
+  }
+
+  /**
+   * The vehicles a godown-to-godown transfer may pick (inventory:transfer): registration, model, status, where it is on
+   * record and, when it is busy, the trip or the transfer challan it is on (inventory refuses a busy vehicle with 409
+   * VEHICLE_BUSY, so the form greys it). Nothing else: no odometer, payload, drivers or collectors.
+   */
+  async transferVehicles() {
+    const vehicles = await this.prisma.vehicle.findMany({
+      // A retired vehicle carries nothing
+      where: { active: true },
+      select: {
+        id: true,
+        regNumber: true,
+        model: true,
+        status: true,
+        currentYardId: true,
+        currentYard: { select: { name: true } },
+        trips: { where: { status: { in: ACTIVE_TRIP_STATUSES } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1, select: { tripNumber: true } },
+        transfers: { where: { status: 'IN_TRANSIT' }, orderBy: [{ dispatchedAt: 'desc' }, { id: 'desc' }], take: 1, select: { challanNo: true } },
+      },
+      orderBy: [{ regNumber: 'asc' }, { id: 'asc' }],
+      take: BOARD_LIMIT,
+    });
+    return {
+      vehicles: vehicles.map((v) => ({
+        id: v.id,
+        regNumber: v.regNumber,
+        model: v.model,
+        status: v.status,
+        currentYardId: v.currentYardId,
+        yardName: v.currentYard?.name ?? null,
+        onTrip: v.trips[0]?.tripNumber ?? null,
+        onTransfer: v.transfers[0]?.challanNo ?? null,
+      })),
+    };
   }
 
   /** Each vehicle with where it is on record and what it is doing. A transfer on the road wins over everything. */
@@ -75,7 +121,7 @@ export class FleetService {
         where: { status: { in: ACTIVE_TRIP_STATUSES } },
         orderBy: { createdAt: 'desc' as const },
         take: 1,
-        include: { takenFromYard: true, _count: { select: { stops: true } } },
+        include: { takenFromYard: true, _count: LIVE_STOP_COUNT },
       },
       transfers: {
         where: { status: 'IN_TRANSIT' },
@@ -141,7 +187,8 @@ export class FleetService {
   async board(query: ListVehiclesQueryDto) {
     const where = this.vehicleWhere(query);
     const [all, yards, total, tripMismatches, transferMismatches] = await Promise.all([
-      this.prisma.vehicle.findMany({ include: this.vehicleInclude(), orderBy: [{ regNumber: 'asc' }, { id: 'asc' }], take: BOARD_LIMIT }),
+      // The yards hold the vehicles in service; a retired one is on the vehicles page only
+      this.prisma.vehicle.findMany({ where: { active: true }, include: this.vehicleInclude(), orderBy: [{ regNumber: 'asc' }, { id: 'asc' }], take: BOARD_LIMIT }),
       this.prisma.yard.findMany({ where: { active: true, kind: 'PARKING' }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: BOARD_LIMIT }),
       this.prisma.vehicle.count({ where }),
       this.prisma.deliveryTrip.count({ where: { yardMismatch: true } }),
@@ -428,7 +475,7 @@ export class FleetService {
       throw new ConflictException({ error: ERROR_CODES.YARD_IN_USE, message: `${yard.name} still has ${parked.map((v) => v.regNumber).join(', ')}; move ${parked.length === 1 ? 'it' : 'them'} first.` });
     }
     if (staged > 0) {
-      throw new ConflictException({ error: ERROR_CODES.YARD_IN_USE, message: `${yard.name} still has ${staged} active trip(s) staged.` });
+      throw new ConflictException({ error: ERROR_CODES.YARD_IN_USE, message: `${yard.name} still has ${countOf(staged, 'active trip')} staged.` });
     }
     if (yard.kind === 'PARKING' && (await this.prisma.yard.count({ where: { active: true, kind: 'PARKING' } })) <= 1) {
       throw new ConflictException({ error: ERROR_CODES.LAST_YARD, message: 'Keep at least one yard.' });
@@ -443,6 +490,7 @@ export class FleetService {
   private vehicleWhere(query: ListVehiclesQueryDto): Prisma.VehicleWhereInput {
     const or = searchAcross(query.search, ['regNumber', 'model']);
     return {
+      ...(query.active === 'all' ? {} : { active: query.active !== 'false' }),
       ...(query.status?.length ? { status: { in: query.status as VehicleStatus[] } } : {}),
       ...(query.yardId ? { currentYardId: query.yardId } : {}),
       ...(or ? { OR: or } : {}),

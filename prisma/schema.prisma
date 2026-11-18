@@ -27,6 +27,29 @@ enum VehicleStatus {
   MAINTENANCE
 }
 
+// Who owns the vehicle: the company, or hired with its owner's name
+enum VehicleOwnership {
+  OWN
+  HIRED
+}
+
+enum FuelType {
+  DIESEL
+  PETROL
+  CNG
+  ELECTRIC
+}
+
+// A vehicle's papers, each with its validity (Motor Vehicles Act and GST transport rules)
+enum VehicleDocumentKind {
+  RC
+  INSURANCE
+  FITNESS
+  PERMIT
+  PUC
+  ROAD_TAX
+}
+
 enum YardKind {
   PARKING
   STAGING_BAY
@@ -49,6 +72,13 @@ enum VehicleEventType {
   RELOCATED
   TRANSFER_DISPATCHED
   TRANSFER_RECEIVED
+  // The vehicle master (vehicles.service.ts)
+  ADDED
+  EDITED
+  RETIRED
+  REINSTATED
+  MAINTENANCE_STARTED
+  MAINTENANCE_ENDED
 }
 
 enum OverrideAction {
@@ -67,15 +97,73 @@ model Vehicle {
   status          VehicleStatus     @default(AVAILABLE)
   currentYardId   String?
   currentYard     Yard?             @relation("VehicleCurrentYard", fields: [currentYardId], references: [id])
+  // In service. A retired vehicle keeps its trips and history but leaves the board, dispatch and transfers
+  active          Boolean           @default(true)
+  retiredAt       DateTime?
+  retiredReason   String?
+  ownership       VehicleOwnership  @default(OWN)
+  ownerName       String? // The hired vehicle's owner
+  fuelType        FuelType?
   trips           DeliveryTrip[]
   history         VehicleHistory[]
   transfers       VehicleTransfer[]
+  documents       VehicleDocument[]
+  maintenance     VehicleMaintenance[]
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @default(now()) @updatedAt
 
   @@index([status, regNumber])
   @@index([currentYardId])
+  @@index([active, regNumber])
+  // Search: registration and model, contains (searchAcross), on trigram indexes
+  @@index([regNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "vehicles_reg_number_trgm")
+  @@index([model(ops: raw("gin_trgm_ops"))], type: Gin, map: "vehicles_model_trgm")
   @@map("vehicles")
+}
+
+// A paper of a vehicle. A renewal is a new row; the latest validUntil of each kind is the one in force. A wrong entry is
+// removed with a reason (removedAt), never deleted, so the audit keeps what was there
+model VehicleDocument {
+  id            String              @id @default(uuid(7))
+  vehicleId     String
+  vehicle       Vehicle             @relation(fields: [vehicleId], references: [id])
+  kind          VehicleDocumentKind
+  number        String
+  validFrom     DateTime?           @db.Date
+  validUntil    DateTime            @db.Date
+  note          String?
+  createdBy     String
+  removedAt     DateTime?
+  removedBy     String?
+  removedReason String?
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @default(now()) @updatedAt
+
+  @@index([vehicleId, kind, validUntil(sort: Desc)])
+  @@index([validUntil])
+  @@map("vehicle_documents")
+}
+
+// One stay in the workshop: open while endedAt is null (the vehicle is MAINTENANCE meanwhile)
+model VehicleMaintenance {
+  id             String    @id @default(uuid(7))
+  vehicleId      String
+  vehicle        Vehicle   @relation(fields: [vehicleId], references: [id])
+  reason         String
+  startedAt      DateTime  @default(now())
+  startedBy      String
+  startOdometer  Decimal   @db.Decimal(10, 2)
+  expectedBackOn DateTime? @db.Date
+  endedAt        DateTime?
+  endedBy        String?
+  endOdometer    Decimal?  @db.Decimal(10, 2)
+  workshop       String?
+  cost           Decimal?  @db.Decimal(12, 2)
+  note           String?
+
+  @@index([vehicleId, startedAt(sort: Desc)])
+  @@index([endedAt])
+  @@map("vehicle_maintenance")
 }
 
 // Parking yards (Chackai Yard, Pettah Depot) and loading staging bays at the gate

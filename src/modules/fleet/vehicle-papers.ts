@@ -1,0 +1,58 @@
+import { Prisma, VehicleDocumentKind } from '@prisma/client';
+import { businessDate, formatDbDate } from '../../common/utils/date.util';
+
+type Reader = Pick<Prisma.TransactionClient, 'vehicleDocument'>;
+
+/** A paper in force: the latest validity of its kind. A renewal is a new paper, so older ones of the kind no longer count. */
+export interface PaperInForce {
+  id: string;
+  kind: VehicleDocumentKind;
+  number: string;
+  validUntil: string;
+  /** Run out before today (business date). */
+  expired: boolean;
+}
+
+/** Days a paper counts as "due soon" on the vehicle list and the dispatch warning. */
+export const PAPER_DUE_DAYS = 30;
+
+/** The papers in force of each vehicle asked for, from the rows given (any order). Removed rows must already be left out. */
+export function papersInForce(
+  rows: { id: string; vehicleId: string; kind: VehicleDocumentKind; number: string; validUntil: Date }[],
+  today: string = businessDate(),
+): Map<string, PaperInForce[]> {
+  const latest = new Map<string, (typeof rows)[number]>();
+  for (const row of rows) {
+    const key = `${row.vehicleId}:${row.kind}`;
+    const seen = latest.get(key);
+    if (!seen || row.validUntil > seen.validUntil || (row.validUntil.getTime() === seen.validUntil.getTime() && row.id > seen.id)) latest.set(key, row);
+  }
+  const byVehicle = new Map<string, PaperInForce[]>();
+  for (const row of latest.values()) {
+    const validUntil = formatDbDate(row.validUntil)!;
+    const paper: PaperInForce = { id: row.id, kind: row.kind, number: row.number, validUntil, expired: validUntil < today };
+    byVehicle.set(row.vehicleId, [...(byVehicle.get(row.vehicleId) ?? []), paper]);
+  }
+  for (const papers of byVehicle.values()) papers.sort((a, b) => a.validUntil.localeCompare(b.validUntil) || a.kind.localeCompare(b.kind));
+  return byVehicle;
+}
+
+/** The paper that runs out first (already run out first), or null when the vehicle has none on record. */
+export function nextPaperDue(papers: PaperInForce[] | undefined): PaperInForce | null {
+  return papers?.[0] ?? null;
+}
+
+/**
+ * Reads the papers in force of these vehicles. Bounded: a vehicle has six kinds of paper, and the renewals of a few years;
+ * the cap keeps one call to the page's vehicles.
+ */
+export async function readPapersInForce(db: Reader, vehicleIds: string[], today: string = businessDate()): Promise<Map<string, PaperInForce[]>> {
+  if (vehicleIds.length === 0) return new Map();
+  const rows = await db.vehicleDocument.findMany({
+    where: { vehicleId: { in: vehicleIds }, removedAt: null },
+    select: { id: true, vehicleId: true, kind: true, number: true, validUntil: true },
+    orderBy: [{ validUntil: 'desc' }, { id: 'desc' }],
+    take: vehicleIds.length * 60,
+  });
+  return papersInForce(rows, today);
+}
