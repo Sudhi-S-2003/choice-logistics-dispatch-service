@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException, ConflictException, UnprocessableEntityException } from '@nestjs/common';
-import { Prisma, TripStatus, VehicleEventType } from '@prisma/client';
+import { Prisma, TripStatus, VehicleEventType, YardKind } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { OutboxService } from '../../infrastructure/messaging/outbox.service';
 import {
@@ -12,8 +12,11 @@ import {
   LIVE_STOP_STATUSES,
   PRE_RELEASE_STATUSES,
 } from '../../common/constants/business.constants';
-import { calendarYear } from '../../common/utils/date.util';
+import { inChunks, inList } from '../../common/utils/bounded';
+import { calendarYear } from '../../common/utils/business-dates';
+import { fromDbDate } from '../../common/utils/date.util';
 import { toNumber } from '../../common/utils/money.util';
+import { missingPapers, Paper } from './stop-papers.service';
 
 type Tx = Prisma.TransactionClient;
 
@@ -29,13 +32,6 @@ export const TRIP_DETAIL_INCLUDE = {
   },
 } satisfies Prisma.DeliveryTripInclude;
 
-/**
- * A trip's stopCount wherever a screen shows one (GET /dispatch/trips, GET /dispatch/override-options, GET /driver/trips,
- * and activeTrip on GET /fleet/board and GET /fleet/vehicles/:id/locations): the stops still on it. A stop removed, moved
- * or returned to the depot keeps its row for the history, and is not counted.
- */
-export const LIVE_STOP_COUNT = { select: { stops: { where: { status: { in: LIVE_STOP_STATUSES } } } } } satisfies Prisma.DeliveryTripInclude['_count'];
-
 export type TripDetail = Prisma.DeliveryTripGetPayload<{ include: typeof TRIP_DETAIL_INCLUDE }>;
 export type StopDetail = TripDetail['stops'][number];
 
@@ -48,6 +44,25 @@ export class TripCoreService {
     private readonly prisma: PrismaService,
     private readonly outbox: OutboxService,
   ) {}
+
+  /**
+   * The stopCount of each of these trips, wherever a screen shows one (GET /dispatch/trips, GET /dispatch/override-options, GET
+   * /driver/trips, and activeTrip on GET /fleet/board and GET /fleet/vehicles/:id/locations): the stops still on it. A stop
+   * removed, moved or returned to the depot keeps its row for the history, and is not counted. Of the trips shown only: a
+   * relation's _count would add up every trip there has been.
+   */
+  async liveStopCounts(tripIds: string[]): Promise<Map<string, number>> {
+    const counts = await inChunks(tripIds, (run) =>
+      this.prisma.tripStop.groupBy({
+        by: ['tripId'],
+        where: { tripId: { in: inList(run) }, status: { in: LIVE_STOP_STATUSES } },
+        _count: { _all: true },
+        orderBy: { tripId: 'asc' },
+        take: run.length,
+      }),
+    );
+    return new Map(counts.map((c) => [c.tripId, c._count._all]));
+  }
 
   async findTripOrThrow(id: string, tx: Tx = this.prisma): Promise<TripDetail> {
     const trip = await tx.deliveryTrip.findUnique({ where: { id }, include: TRIP_DETAIL_INCLUDE });
@@ -140,13 +155,28 @@ export class TripCoreService {
   }
 
   /**
+   * The yard a vehicle is being parked at, or the bay a trip is being staged on, in use and held to the end of the transaction:
+   * its removal, or a change of its kind, waits; one that came first is seen here (null).
+   */
+  async holdYard(tx: Tx, id: string, kind: YardKind): Promise<{ id: string; name: string } | null> {
+    const [yard] = await tx.$queryRaw<{ id: string; name: string }[]>`SELECT id, name FROM yards WHERE id = ${id} AND active AND kind::text = ${kind} FOR SHARE`;
+    return yard ?? null;
+  }
+
+  async holdParkingYard(tx: Tx, id: string) {
+    const yard = await this.holdYard(tx, id, 'PARKING');
+    if (!yard) throw new NotFoundException({ error: ERROR_CODES.YARD_NOT_FOUND, message: `Parking yard ${id} does not exist` });
+    return yard;
+  }
+
+  /**
    * After a stop leaves an unreleased trip: the sign-off no longer stands, and a trip with nothing left on it is
    * cancelled, which frees its vehicle and driver.
    */
   async afterStopLeft(tx: Tx, tripId: string, actorId: string) {
     const trip = await tx.deliveryTrip.findUnique({ where: { id: tripId }, include: { vehicle: { select: { regNumber: true } } } });
     if (!trip || !PRE_RELEASE_STATUSES.includes(trip.status)) return;
-    const left = await tx.tripStop.count({ where: { tripId, status: { in: ['PENDING', 'RECHECK'] } } });
+    const left = await tx.tripStop.count({ where: { tripId, status: { in: ['PENDING', 'RECHECK'] } }, orderBy: { tripId: 'asc' }, take: 1 });
     if (left === 0) {
       await this.moveStatus(tx, trip, TripStatus.CANCELLED, { loadCheckedAt: null, loadCheckedBy: null, closedAt: new Date() });
       await this.audit(tx, {
@@ -162,10 +192,6 @@ export class TripCoreService {
     }
   }
 
-  /** The stop this order last rode with its invoice, if any: a returned order keeps its freight as invoiced. */
-  lastInvoicedStop(orderId: string) {
-    return this.prisma.tripStop.findFirst({ where: { orderId, invoiceNo: { not: null } }, orderBy: { createdAt: 'desc' }, select: { extraCharges: true } });
-  }
 
   /**
    * Optimistic status move: the row must still be in `from`.
@@ -240,8 +266,8 @@ export class TripCoreService {
     });
   }
 
-  /** One row of a dispatch trip list; the trip is read with LIVE_STOP_COUNT. */
-  toTripSummary(t: Prisma.DeliveryTripGetPayload<{ include: { vehicle: true; _count: typeof LIVE_STOP_COUNT } }>) {
+  /** One row of a dispatch trip list, with its stops from liveStopCounts. */
+  toTripSummary(t: Prisma.DeliveryTripGetPayload<{ include: { vehicle: true } }>, stopCount: number) {
     return {
       tripId: t.id,
       tripNumber: t.tripNumber,
@@ -252,7 +278,7 @@ export class TripCoreService {
       driverId: t.driverId,
       routeName: t.routeName,
       collectorId: t.collectorId,
-      stopCount: t._count.stops,
+      stopCount,
       loadCheckedAt: t.loadCheckedAt?.toISOString() ?? null,
       releasedAt: t.releasedAt?.toISOString() ?? null,
       startedAt: t.startedAt?.toISOString() ?? null,
@@ -288,6 +314,8 @@ export class TripCoreService {
       invoiceNo: s.invoiceNo,
       irn: (s.einvoice as { irn?: string } | null)?.irn ?? null,
       ewbNo: (s.ewayBill as { ewbNo?: string } | null)?.ewbNo ?? null,
+      // What the stop still waits for before it may travel (INVOICE, IRN, EWAY_BILL); empty when it has its papers
+      papersMissing: missingPapers(s) as Paper[],
       loadProgress: { loaded, total: s.lines.length },
       lines: s.lines.map((l) => ({
         lineId: l.orderLineId,
@@ -314,7 +342,7 @@ export class TripCoreService {
               amount: toNumber(c.amount),
               reference: c.reference,
               bankName: c.bankName,
-              chequeDate: c.chequeDate?.toISOString().slice(0, 10) ?? null,
+              chequeDate: fromDbDate(c.chequeDate),
               photoUrl: c.photoUrl,
             })),
           }
@@ -370,7 +398,7 @@ export class TripCoreService {
           customer: s.customerName,
           number: c.reference ?? '',
           bankName: c.bankName ?? '',
-          chequeDate: c.chequeDate?.toISOString().slice(0, 10) ?? '',
+          chequeDate: fromDbDate(c.chequeDate) ?? '',
           amount: toNumber(c.amount),
           photoUrl: c.photoUrl ?? '',
         })),

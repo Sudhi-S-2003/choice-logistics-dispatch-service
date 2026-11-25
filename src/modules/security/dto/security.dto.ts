@@ -1,9 +1,9 @@
 import { MaxLength, IsString, IsNotEmpty, IsOptional, IsBoolean, IsArray, ArrayMinSize, IsIn, IsNumber, Min, ValidateIf, ArrayMaxSize, Max } from 'class-validator';
 import { Type } from 'class-transformer';
-import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
+import { CursorPaginationQueryDto } from '../../../common/dto/cursor-query.dto';
 import { FilterId, SearchText } from '../../../common/dto/list-query';
 
-export class LoadingTripsQueryDto extends PaginationQueryDto {
+export class LoadingTripsQueryDto extends CursorPaginationQueryDto {
   // Matches trip number or route name
   @SearchText()
   search?: string;

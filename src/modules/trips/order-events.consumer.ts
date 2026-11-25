@@ -163,12 +163,12 @@ export class OrderEventsConsumer implements OnApplicationBootstrap, OnModuleDest
     if (!stop || stop.status !== 'RECHECK') return;
 
     // Quantities may have changed during recheck / adjustment: rebuild the gate checklist
-    const [lines, totals] = await Promise.all([this.assembler.freshChecklist(orderId), this.assembler.freshTotals(orderId, stop.extraCharges)]);
+    const [lines, fresh] = await Promise.all([this.assembler.freshChecklist(orderId), this.assembler.freshTotals([stop])]);
     await this.prisma.$transaction(async (tx) => {
       await tx.tripStopLine.deleteMany({ where: { stopId: stop.id } });
       await tx.tripStop.update({
         where: { id: stop.id },
-        data: { status: 'PENDING', statusNote: note, ...totals, lines: { create: lines } },
+        data: { status: 'PENDING', statusNote: note, ...fresh.get(orderId), lines: { create: lines } },
       });
     });
   }
@@ -192,10 +192,10 @@ export class OrderEventsConsumer implements OnApplicationBootstrap, OnModuleDest
       return;
     }
 
-    const [lines, totals] = await Promise.all([this.assembler.freshChecklist(event.orderId), this.assembler.freshTotals(event.orderId, stop.extraCharges)]);
+    const [lines, fresh] = await Promise.all([this.assembler.freshChecklist(event.orderId), this.assembler.freshTotals([stop])]);
     await this.prisma.$transaction(async (tx) => {
       await tx.tripStopLine.deleteMany({ where: { stopId: stop.id } });
-      await tx.tripStop.update({ where: { id: stop.id }, data: { ...totals, lines: { create: lines } } });
+      await tx.tripStop.update({ where: { id: stop.id }, data: { ...fresh.get(event.orderId), lines: { create: lines } } });
       if (stop.trip.status === TripStatus.LOAD_CHECKED) {
         await this.core.moveStatus(tx, stop.trip, TripStatus.LOADING, { loadCheckedAt: null, loadCheckedBy: null });
       }
@@ -213,6 +213,7 @@ export class OrderEventsConsumer implements OnApplicationBootstrap, OnModuleDest
   private async refreshTotals(orderId: string) {
     const stop = await this.core.findLiveStop(orderId);
     if (!stop || !PRE_RELEASE_STATUSES.includes(stop.trip.status) || stop.status === 'DELIVERED') return;
-    await this.prisma.tripStop.update({ where: { id: stop.id }, data: await this.assembler.freshTotals(orderId, stop.extraCharges) });
+    const totals = (await this.assembler.freshTotals([stop])).get(orderId);
+    if (totals) await this.prisma.tripStop.update({ where: { id: stop.id }, data: totals });
   }
 }

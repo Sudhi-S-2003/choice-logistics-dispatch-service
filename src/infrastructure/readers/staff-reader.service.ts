@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Pool } from 'pg';
-import { createReadPool, readQuery } from './pg-reader';
+import { inChunks } from '../../common/utils/bounded';
+import { createReadPool, Pool, readQuery } from './pg-reader';
 
 export interface StaffMember {
   id: string;
@@ -54,7 +54,9 @@ export class StaffReaderService implements OnModuleDestroy {
   async findPeople(ids: string[]): Promise<Map<string, StaffMember>> {
     const unique = [...new Set(ids.filter(Boolean))];
     if (unique.length === 0) return new Map();
-    const rows = await readQuery<any>(this.pool, 'choice_auth_db', `SELECT ${COLUMNS} FROM v_staff_directory WHERE user_id = ANY($1::text[])`, [unique]);
+    const rows = await inChunks(unique, (run) =>
+      readQuery<any>(this.pool, 'choice_auth_db', `SELECT ${COLUMNS} FROM v_staff_directory WHERE user_id = ANY($1::text[]) LIMIT $2`, [run, run.length]),
+    );
     return new Map(rows.map((r) => [r.user_id, toMember(r)]));
   }
 
@@ -78,7 +80,7 @@ export class StaffReaderService implements OnModuleDestroy {
     const rows = await readQuery<any>(
       this.pool,
       'choice_auth_db',
-      `SELECT handover_id, company_id, kind, trip_id, from_user_id, to_user_id FROM v_open_handovers WHERE handover_id = $1`,
+      `SELECT handover_id, company_id, kind, trip_id, from_user_id, to_user_id FROM v_open_handovers WHERE handover_id = $1 LIMIT 1`,
       [handoverId],
     );
     const r = rows[0];

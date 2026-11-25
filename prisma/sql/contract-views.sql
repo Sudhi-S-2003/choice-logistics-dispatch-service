@@ -14,7 +14,7 @@
 -- trip_id is delivery_trips.id, the tripId the API returns; trip_no is the printed trip number.
 -- order_id is the order's id in order-sales-service, not its number. A moved or removed stop keeps its
 -- row, so one order can have a row per trip. invoice_no is null until the trip is released.
--- grand_total is the order value snapshot at assignment, without delivery charges added at staging.
+-- grand_total is the stop's invoice value, freight included: as predicted until the release, as invoiced after it.
 CREATE OR REPLACE VIEW v_delivery_stops AS
 SELECT
   s.id                 AS stop_id,
@@ -34,13 +34,16 @@ FROM trip_stops s
 JOIN delivery_trips t ON t.id = s."tripId"
 LEFT JOIN proofs_of_delivery p ON p."stopId" = s.id;
 
--- How many of a company's trips are in each status (consumed by order-sales-service for the billing desk overview).
+-- How many of a company's trips are in each open status. Both consumers use these four alone (order-sales-service for the billing
+-- desk overview, analytics-reporting-service for the fleet card), so the trips closed or cancelled over the years are never read
+-- or counted: the statuses are written here, as delivery_trips_open_idx has them.
 CREATE OR REPLACE VIEW v_trip_status_counts AS
 SELECT
   t."companyId"  AS company_id,
   t.status::text AS status,
   COUNT(*)::int  AS trip_count
 FROM delivery_trips t
+WHERE t.status IN ('LOADING', 'LOAD_CHECKED', 'STAGED', 'OUT_FOR_DELIVERY')
 GROUP BY t."companyId", t.status;
 
 -- Trips as auth-staff-service sees them (duties and the crew board): who is on each, never money.
@@ -61,6 +64,27 @@ SELECT
 FROM delivery_trips t
 JOIN vehicles v ON v.id = t."vehicleId";
 
+-- The trips still open, one a vehicle and one a driver at most (consumed by inventory-godown-service: is this vehicle free?, and by
+-- auth-staff-service: is this driver free?, the crew board's open trips). Every column of v_crew_trips, of the same types;
+-- closed_at is null on all of them. The statuses are written here, so a reader's filter on company_id, vehicle_id or driver_id
+-- reads the open trips alone, on an index, whatever has been driven over the years.
+CREATE OR REPLACE VIEW v_open_trips AS
+SELECT
+  t.id            AS trip_id,
+  t."companyId"   AS company_id,
+  t."vehicleId"   AS vehicle_id,
+  t."driverId"    AS driver_id,
+  t."tripNumber"  AS trip_number,
+  t.status::text  AS status,
+  t."routeName"   AS route_name,
+  v."regNumber"   AS vehicle_reg,
+  t."securityId"  AS security_id,
+  t."closedAt"    AS closed_at,
+  t."collectorId" AS collector_id
+FROM delivery_trips t
+JOIN vehicles v ON v.id = t."vehicleId"
+WHERE t.status IN ('LOADING', 'LOAD_CHECKED', 'STAGED', 'OUT_FOR_DELIVERY');
+
 -- Vehicles and yards for a godown transfer (consumed by inventory-godown-service): the number on the challan's e-Way
 -- Bill, and the yard the vehicle is recorded at, which a transfer checks and moves as a trip does.
 CREATE OR REPLACE VIEW v_vehicles AS
@@ -74,7 +98,8 @@ CREATE OR REPLACE VIEW v_yards AS
 SELECT
   y.id     AS yard_id,
   y.name   AS name,
-  y.active AS active
+  y.active AS active,
+  y.kind::text AS kind -- PARKING | STAGING_BAY: a vehicle parks at a PARKING yard only
 FROM yards y;
 
 -- What happened on trips, stops, yards and vehicles, for the activity log (analytics-reporting-service).
@@ -108,17 +133,32 @@ $$;
 -- Its own limits, whoever connects and by which path. Consumers reach PostgreSQL through PgBouncer in transaction
 -- mode, which passes no startup setting, so a reader cannot set statement_timeout when it connects. A consumer that
 -- needs longer sets its own limit inside a short transaction (set_config(..., true)); none can stay idle in one for long
-ALTER ROLE choice_logistics_reader SET statement_timeout = '2s';
-ALTER ROLE choice_logistics_reader SET idle_in_transaction_session_timeout = '60s';
+-- Set only when they are not already in place: ALTER ROLE needs the ADMIN option on the role, which the owner gets
+-- when it creates the role and CloudNativePG's role reconcile later revokes (operations/TROUBLESHOOTING.md, "permission
+-- denied to alter role"). Once set they stay, so a later release needs no right to alter the role.
+DO $$
+BEGIN
+  IF (SELECT rolconfig FROM pg_roles WHERE rolname = 'choice_logistics_reader')
+       @> ARRAY['statement_timeout=2s', 'idle_in_transaction_session_timeout=60s'] THEN
+    RETURN;
+  END IF;
+  IF NOT pg_has_role(current_user, 'choice_logistics_reader', 'MEMBER WITH ADMIN OPTION') THEN
+    RAISE EXCEPTION 'choice_logistics_reader needs its limits set, and % holds no ADMIN option on it', current_user
+      USING HINT = format('As the superuser: GRANT choice_logistics_reader TO %I WITH ADMIN OPTION, INHERIT FALSE, SET FALSE; then sync again.', current_user);
+  END IF;
+  ALTER ROLE choice_logistics_reader SET statement_timeout = '2s';
+  ALTER ROLE choice_logistics_reader SET idle_in_transaction_session_timeout = '60s';
+END
+$$;
 
 GRANT CONNECT ON DATABASE choice_logistics_db TO choice_logistics_reader;
 GRANT USAGE ON SCHEMA public TO choice_logistics_reader;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM choice_logistics_reader;
-GRANT SELECT ON v_delivery_stops, v_trip_status_counts, v_crew_trips, v_vehicles, v_yards, v_trip_audit TO choice_logistics_reader;
+GRANT SELECT ON v_delivery_stops, v_trip_status_counts, v_crew_trips, v_open_trips, v_vehicles, v_yards, v_trip_audit TO choice_logistics_reader;
 
 -- =============================================================================
 -- analytics-reporting-service: dashboard and activity. Same reader role.
--- closed_at, started_at and at are timestamp(3) holding UTC. Vehicles and yards belong to no book.
+-- closed_at, started_at and at are timestamptz instants (P9). Vehicles and yards belong to no book.
 -- =============================================================================
 
 CREATE OR REPLACE VIEW v_analytics_trips AS
@@ -140,22 +180,23 @@ SELECT
 FROM delivery_trips t
 JOIN vehicles v ON v.id = t."vehicleId";
 
+-- A retired vehicle is active = false (the dashboard counts the fleet in service).
 CREATE OR REPLACE VIEW v_analytics_vehicles AS
 SELECT
   v.id           AS vehicle_id,
   v."regNumber"  AS reg_number,
-  v.status::text AS status
+  v.status::text AS status,
+  v.active       AS active
 FROM vehicles v;
 
--- On-the-road overrides, per company.
+-- On-the-road overrides, per company: a range of trip_override_logs_companyId_at_id_idx, no trip read.
 CREATE OR REPLACE VIEW v_analytics_trip_overrides AS
 SELECT
   o.id            AS override_id,
-  t."companyId"   AS company_id,
+  o."companyId"   AS company_id,
   o.action::text  AS action,
   o.at            AS at
-FROM trip_override_logs o
-JOIN delivery_trips t ON t.id = o."tripId";
+FROM trip_override_logs o;
 
 -- Vehicle taken from a yard other than the one on record, on a trip or a godown transfer, for the dashboard's exceptions.
 CREATE OR REPLACE VIEW v_analytics_location_mismatches AS

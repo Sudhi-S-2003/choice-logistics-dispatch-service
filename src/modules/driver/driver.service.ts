@@ -8,16 +8,20 @@ import {
 import { Prisma, TripStatus, VehicleStatus } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { MediaStorageService } from '../../infrastructure/storage/media-storage.service';
-import { LIVE_STOP_COUNT, TripCoreService } from '../trips/trip-core.service';
+import { TripCoreService } from '../trips/trip-core.service';
 import { StartTripDto, DeliverOrderDto, CompleteTripDto, CollectionDto, MyTripsQueryDto } from './dto/driver.dto';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { assertCompanyAllowed } from '../../common/utils/company-access.util';
 import { isWildcard, PERMISSIONS } from '../../common/constants/permissions.constant';
 import { DispatchService } from '../dispatch/dispatch.service';
-import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
-import { ERROR_CODES, KAFKA_EVENTS } from '../../common/constants/business.constants';
+import { issuedSince, StopPapersService } from '../trips/stop-papers.service';
+import { boundedList } from '../../common/dto/bounded-list';
+import { dateRange } from '../../common/dto/list-query';
+import { inList } from '../../common/utils/bounded';
+import { COLLECTION_MODES, ERROR_CODES, KAFKA_EVENTS } from '../../common/constants/business.constants';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
 import { countOf, plural } from '../../common/utils/plural.util';
+import { toDbDate } from '../../common/utils/date.util';
 
 const GEO = /^\s*(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$/;
 const NO_YARD = 'No yard recorded';
@@ -39,34 +43,39 @@ export class DriverService {
     private readonly media: MediaStorageService,
     private readonly core: TripCoreService,
     private readonly dispatch: DispatchService,
+    private readonly papers: StopPapersService,
   ) {}
 
   async myTrips(user: RequestUser, query: MyTripsQueryDto) {
+    const createdAt = dateRange(query.from, query.to);
     const where: Prisma.DeliveryTripWhereInput = {
       driverId: user.id,
-      companyId: { in: user.companies },
+      companyId: { in: inList(user.companies) },
       status: query.status?.length ? { in: query.status as TripStatus[] } : { not: TripStatus.CANCELLED },
+      ...(createdAt ? { createdAt } : {}),
     };
-    const [trips, total] = await Promise.all([
-      this.prisma.deliveryTrip.findMany({
-        where,
-        include: { vehicle: true, _count: LIVE_STOP_COUNT },
-        skip: query.skip,
-        take: query.limit,
-        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
-      }),
-      this.prisma.deliveryTrip.count({ where }),
-    ]);
+    // By cursor or to a fixed depth on (createdAt, id), index [driverId, createdAt desc, id desc]
+    const { rows: trips, pagination, nextCursor } = await boundedList(
+      query,
+      { sortBy: 'createdAt', sortOrder: 'desc', date: true },
+      where,
+      (args) => this.prisma.deliveryTrip.findMany({ ...args, include: { vehicle: true } }),
+      (args) => this.prisma.deliveryTrip.count(args),
+    );
+    const stops = await this.core.liveStopCounts(trips.map((t) => t.id));
     const items = trips.map((t) => ({
       tripId: t.id,
       tripNumber: t.tripNumber,
       status: t.status,
       vehicleReg: t.vehicle.regNumber,
       routeName: t.routeName,
-      stopCount: t._count.stops,
+      stopCount: stops.get(t.id) ?? 0,
       canStart: t.status === TripStatus.STAGED,
+      createdAt: t.createdAt.toISOString(),
+      startedAt: t.startedAt?.toISOString() ?? null,
+      closedAt: t.closedAt?.toISOString() ?? null,
     }));
-    return buildPaginatedResponse(items, total, query.page, query.limit);
+    return { items, pagination, nextCursor };
   }
 
   /**
@@ -75,7 +84,8 @@ export class DriverService {
   async runSheet(user: RequestUser, tripId: string) {
     const trip = await this.core.findTripOrThrow(tripId);
     this.assertMayView(user, trip);
-    const view = await this.dispatch.withNames(this.core.toTripView(trip));
+    const named = await this.dispatch.withNames(this.core.toTripView(trip));
+    const view = { ...named, stops: await this.dispatch.withDocuments(named.stops) };
     const toCollect = trip.stops
       .filter((s) => s.status === 'PENDING')
       .reduce((acc, s) => acc.plus(s.collectable), ZERO);
@@ -97,6 +107,9 @@ export class DriverService {
     if (trip.status !== TripStatus.STAGED) {
       throw new ConflictException({ error: ERROR_CODES.TRIP_INVALID_STATE, message: `${trip.tripNumber} has already started.` });
     }
+    // Every stop with its papers (D-N6): asked after the state, so a replay of a start that went through still reads "already started"
+    const stops = trip.stops.filter((s) => s.status === 'PENDING');
+    const checked = await this.papers.assertPapers(stops, `${trip.tripNumber} cannot start yet`);
 
     const odometer = dec(dto.startOdometer);
     if (odometer.lt(trip.vehicle.currentOdometer)) {
@@ -115,7 +128,6 @@ export class DriverService {
     const recordedYardId = trip.vehicle.currentYardId;
     // A vehicle with no yard on record, taken from one, differs from the record too
     const mismatch = recordedYardId !== yard.id;
-    const stops = trip.stops.filter((s) => s.status === 'PENDING');
     const km = odometer.toFixed(1);
     const recorded = recordedYardId ? await this.prisma.yard.findUnique({ where: { id: recordedYardId }, select: { name: true } }) : null;
     const mismatchText = `${trip.vehicle.regNumber} recorded at ${recorded?.name ?? NO_YARD}, taken from ${yard.name} (${trip.tripNumber})`;
@@ -129,6 +141,16 @@ export class DriverService {
         yardMismatch: mismatch,
         startedAt,
       });
+      // The numbers that came after the release travel with the stop: the trip's papers print them, Part B follows them
+      for (const { stop, held } of checked) {
+        const einvoice = issuedSince(stop.einvoice, held?.einvoice, 'irn');
+        const ewayBill = issuedSince(stop.ewayBill, held?.ewayBill, 'ewbNo');
+        if (!einvoice && !ewayBill) continue;
+        await tx.tripStop.update({
+          where: { id: stop.id },
+          data: { ...(einvoice ? { einvoice: einvoice as Prisma.InputJsonObject } : {}), ...(ewayBill ? { ewayBill: ewayBill as Prisma.InputJsonObject } : {}) },
+        });
+      }
       await tx.vehicle.update({
         where: { id: trip.vehicle.id },
         // Its yard stays on record until it parks: the board shows it on the road, and the yard cannot be removed under it
@@ -245,6 +267,8 @@ export class DriverService {
     if (stop.status !== 'PENDING') {
       throw new ConflictException({ error: ERROR_CODES.TRIP_INVALID_STATE, message: `${stop.orderNo} is already ${stop.status}` });
     }
+    // A stop added on the road may still wait for a paper (D-N6); a delivery that waited offline goes through when it is there
+    await this.papers.assertPapers([stop], `${stop.orderNo} cannot be delivered yet`);
 
     if (!this.media.isImageReference(dto.podPhotoUrl)) {
       throw new UnprocessableEntityException({
@@ -315,7 +339,7 @@ export class DriverService {
               amount: dec(c.amount),
               reference: c.reference ?? null,
               bankName: c.bankName ?? null,
-              chequeDate: c.chequeDate ? new Date(`${c.chequeDate}T00:00:00.000Z`) : null,
+              chequeDate: c.chequeDate ? toDbDate(c.chequeDate) : null,
               photoUrl: c.photoUrl ?? null,
             })),
           },
@@ -379,13 +403,14 @@ export class DriverService {
         details: { startOdometer: toNumber(start), submittedOdometer: toNumber(end) },
       });
     }
-    const yard = await this.findYard(dto.parkedAtYardId);
 
     const totals = await this.prisma.deliveryCollection.groupBy({
       by: ['mode'],
       where: { tripId: trip.id },
       _sum: { amount: true },
       _count: { _all: true },
+      orderBy: { mode: 'asc' },
+      take: COLLECTION_MODES.length,
     });
     const sum = (mode: string) => dec(totals.find((t) => t.mode === mode)?._sum.amount ?? 0);
     const cash = sum('CASH');
@@ -396,6 +421,7 @@ export class DriverService {
 
     const closedAt = new Date();
     await this.prisma.$transaction(async (tx) => {
+      const yard = await this.core.holdParkingYard(tx, dto.parkedAtYardId);
       await this.core.moveStatus(tx, trip, TripStatus.TRIP_CLOSED, {
         endOdometer: end,
         totalDistance: distance,

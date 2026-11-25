@@ -16,8 +16,16 @@
     "db:views": "prisma db execute --file prisma/sql/contract-views.sql --schema prisma/schema.prisma",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\"",
     "test": "jest",
+    "test:list-filters": "ts-node test/list-filters-exercise.ts",
     "test:uuidv7": "ts-node test/uuidv7-check.ts",
-    "test:exercise": "npm run test:uuidv7 && ts-node test/exercise.ts"
+    "test:dates": "ts-node test/dates-exercise.ts",
+    "test:zones": "node test/run-zones.js",
+    "test:reader-password": "ts-node test/reader-password-exercise.ts",
+    "test:bounded": "ts-node test/bounded-queries.ts",
+    "test:paging": "ts-node test/paging-exercise.ts",
+    "test:yards": "ts-node test/yards-db-exercise.ts",
+    "test:reader-role": "ts-node test/reader-role-exercise.ts",
+    "test:exercise": "npm run test:uuidv7 && npm run test:dates && npm run test:bounded && npm run test:reader-password && ts-node test/exercise.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^9.4.0",

@@ -1,8 +1,10 @@
-import { IsString, IsNotEmpty, IsOptional, IsEnum, IsIn, IsInt, IsNumber, Max, MaxLength, Min, ValidateBy } from 'class-validator';
-import { Type } from 'class-transformer';
+import { IsString, IsNotEmpty, IsOptional, IsEnum, IsIn, IsInt, IsNumber, Max, MaxLength, Min, MinLength, ValidateBy } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 import { FuelType, VehicleDocumentKind, VehicleEventType, VehicleOwnership, VehicleStatus, YardKind } from '@prisma/client';
+import { CursorPaginationQueryDto } from '../../../common/dto/cursor-query.dto';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
 import { BusinessDate, CsvIn, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
+import { isRealDate } from '../../../common/utils/date.util';
 
 const VEHICLE_SORT = ['regNumber', 'status'] as const;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -16,9 +18,7 @@ export const CalendarDate = (field: string) =>
     name: 'isCalendarDate',
     validator: {
       validate: (value) => {
-        if (typeof value !== 'string' || !ISO_DATE.test(value)) return false;
-        const day = new Date(`${value}T00:00:00.000Z`);
-        return !Number.isNaN(day.getTime()) && day.toISOString().startsWith(value);
+        return typeof value === 'string' && ISO_DATE.test(value) && isRealDate(value);
       },
       defaultMessage: () => `${field} must be a real date, YYYY-MM-DD`,
     },
@@ -52,11 +52,16 @@ export class ListYardsQueryDto extends PaginationQueryDto {
   @IsEnum(YardKind)
   kind?: YardKind;
 
+  // In use (the default, every picker's), removed, or both
+  @IsOptional()
+  @IsIn(['true', 'false', 'all'])
+  active: 'true' | 'false' | 'all' = 'true';
+
   @SearchText()
   search?: string;
 }
 
-export class VehicleHistoryQueryDto extends PaginationQueryDto {
+export class VehicleHistoryQueryDto extends CursorPaginationQueryDto {
   @CsvIn(Object.values(VehicleEventType))
   eventType?: string[];
 
@@ -74,6 +79,16 @@ export class VehicleHistoryQueryDto extends PaginationQueryDto {
   sortOrder: 'asc' | 'desc' = 'desc';
 }
 
+/** GET /fleet/vehicles/:id/locations (on when each began: at) and /maintenance (on startedAt) */
+export class VehicleDatesQueryDto extends CursorPaginationQueryDto {
+  // Inclusive business dates
+  @BusinessDate()
+  from?: string;
+
+  @BusinessDate()
+  to?: string;
+}
+
 export class CreateYardDto {
   @IsString()
   @IsNotEmpty()
@@ -85,11 +100,24 @@ export class CreateYardDto {
   kind?: YardKind;
 }
 
-export class RenameYardDto {
+export class UpdateYardDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(40)
   name: string;
+
+  // Left out, it stays as it is
+  @IsOptional()
+  @IsEnum(YardKind)
+  kind?: YardKind;
+}
+
+export class YardReasonDto {
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @MinLength(3)
+  @MaxLength(200)
+  reason: string;
 }
 
 export class RelocateVehicleDto {

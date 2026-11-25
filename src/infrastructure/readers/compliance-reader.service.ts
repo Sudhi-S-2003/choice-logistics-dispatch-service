@@ -1,8 +1,8 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Pool } from 'pg';
 import { Prisma } from '@prisma/client';
-import { createReadPool, readQuery } from './pg-reader';
+import { inList } from '../../common/utils/bounded';
+import { createReadPool, Pool, readQuery } from './pg-reader';
 
 /** An order's invoice as compliance holds it, while it stands. ewayStatus null: the invoice has no e-Way Bill row. */
 export interface LiveOrderDocument {
@@ -45,7 +45,7 @@ export class ComplianceReaderService implements OnModuleDestroy {
       const rows = await readQuery<{ eway_threshold: string | number | null }>(
         this.pool,
         'choice_compliance_db',
-        'SELECT eway_threshold FROM v_system_settings WHERE company_id = $1',
+        'SELECT eway_threshold FROM v_system_settings WHERE company_id = $1 LIMIT 1',
         [companyId],
       );
       const value = rows[0]?.eway_threshold;
@@ -64,8 +64,8 @@ export class ComplianceReaderService implements OnModuleDestroy {
         this.pool,
         'choice_compliance_db',
         `SELECT order_id, doc_no, einvoice_status, eway_status
-           FROM v_live_order_documents WHERE company_id = $1 AND order_id = ANY($2::text[])`,
-        [companyId, unique],
+           FROM v_live_order_documents WHERE company_id = $1 AND order_id = ANY($2::text[]) LIMIT $3`,
+        [companyId, inList(unique), unique.length],
       );
       return new Map(rows.map((r) => [r.order_id, { docNo: r.doc_no, einvoiceStatus: r.einvoice_status, ewayStatus: r.eway_status }]));
     } catch {

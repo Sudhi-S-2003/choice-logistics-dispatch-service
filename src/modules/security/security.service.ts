@@ -1,14 +1,15 @@
-import { Injectable, NotFoundException, ConflictException, ForbiddenException } from '@nestjs/common';
-import { Prisma, TripStatus } from '@prisma/client';
+import { BadRequestException, Injectable, NotFoundException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { TripStatus } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { TripCoreService } from '../trips/trip-core.service';
 import { DutyMoveGuardService } from '../trips/duty-move-guard.service';
 import { MarkLoadedDto, FlagLoadLineDto, LoadingTripsQueryDto, MoveTripDutyDto } from './dto/security.dto';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
-import { searchAcross } from '../../common/dto/list-query';
+import { compositeKeyset, isInstant } from '../../common/dto/cursor-query.dto';
+import { inList } from '../../common/utils/bounded';
 import { Actor } from '../dispatch/dispatch.service';
-import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
+import { loadingTripCountSql, loadingTripPageSql, TripLoad, tripLoadsSql } from '../trips/open-trips';
 import { ERROR_CODES, KAFKA_EVENTS, PRE_RELEASE_STATUSES } from '../../common/constants/business.constants';
 import { dec, toNumber } from '../../common/utils/money.util';
 import { countOf, plural } from '../../common/utils/plural.util';
@@ -94,32 +95,24 @@ export class SecurityService {
 
   /** Trips on the bay: loading first, then load-checked (a flag can still reopen one), oldest first. */
   async loadingTrips(companyId: string, query: LoadingTripsQueryDto) {
-    const or = searchAcross(query.search, ['tripNumber', 'routeName']);
-    const where: Prisma.DeliveryTripWhereInput = {
-      companyId,
-      status: { in: PRE_RELEASE_STATUSES },
-      ...(query.vehicleId ? { vehicleId: query.vehicleId } : {}),
-      ...(query.driverId ? { driverId: query.driverId } : {}),
-      ...(or ? { OR: or } : {}),
-    };
-    const [trips, total] = await Promise.all([
-      this.prisma.deliveryTrip.findMany({
-        where,
-        include: {
-          vehicle: true,
-          stagingBay: true,
-          stops: { where: { status: { in: ['PENDING', 'RECHECK'] } }, include: { lines: { select: { loaded: true, flagged: true } } } },
-        },
-        skip: query.skip,
-        take: query.limit,
-        // The enum sorts as declared: LOADING before LOAD_CHECKED
-        orderBy: [{ status: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
-      }),
-      this.prisma.deliveryTrip.count({ where }),
+    const ks = compositeKeyset(query, 'loading', 'asc', 2);
+    const after = ks.position ? { status: String(ks.position.values[0]), createdAt: String(ks.position.values[1]), id: ks.position.id } : null;
+    if (after && (!(PRE_RELEASE_STATUSES as string[]).includes(after.status) || !isInstant(after.createdAt))) {
+      throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
+    }
+    const filter = { vehicleId: query.vehicleId, driverId: query.driverId, search: query.search };
+    const keys = await this.prisma.$queryRaw<{ id: string; status: TripStatus; createdAt: Date }[]>(loadingTripPageSql(companyId, filter, after, ks.take, ks.skip));
+    const ids = keys.slice(0, query.limit).map((k) => k.id);
+    const [found, loads] = await Promise.all([
+      this.prisma.deliveryTrip.findMany({ where: { id: { in: inList(ids) } }, include: { vehicle: true, stagingBay: true }, take: ids.length }),
+      ids.length ? this.prisma.$queryRaw<TripLoad[]>(tripLoadsSql(ids)) : [],
     ]);
+    const byId = new Map(found.map((t) => [t.id, t]));
+    const loadOf = new Map(loads.map((l) => [l.id, l]));
+    const trips = ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
 
     const items = trips.map((t) => {
-      const lines = t.stops.flatMap((s) => s.lines);
+      const load = loadOf.get(t.id);
       return {
         tripId: t.id,
         tripNumber: t.tripNumber,
@@ -129,17 +122,21 @@ export class SecurityService {
         securityId: t.securityId,
         routeName: t.routeName,
         stagingBay: t.stagingBay?.name ?? null,
-        orderCount: t.stops.length,
-        recheckCount: t.stops.filter((s) => s.status === 'RECHECK').length,
-        linesLoaded: lines.filter((l) => l.loaded).length,
-        linesTotal: lines.length,
-        flaggedLines: lines.filter((l) => l.flagged).length,
+        orderCount: load?.orders ?? 0,
+        recheckCount: load?.rechecks ?? 0,
+        linesLoaded: load?.loaded ?? 0,
+        linesTotal: load?.lines ?? 0,
+        flaggedLines: load?.flagged ?? 0,
         loadCheckedBy: t.loadCheckedBy,
         loadCheckedAt: t.loadCheckedAt?.toISOString() ?? null,
         createdAt: t.createdAt.toISOString(),
       };
     });
-    return buildPaginatedResponse(items, total, query.page, query.limit);
+    return ks.respond(
+      keys.map((k) => ({ id: k.id, values: [k.status, k.createdAt.toISOString()] })),
+      items,
+      async (take) => (await this.prisma.$queryRaw<{ n: number }[]>(loadingTripCountSql(companyId, filter, take)))[0].n,
+    );
   }
 
   /** The stop on a truck, for security. The other company's order reads as not found. */
@@ -174,7 +171,7 @@ export class SecurityService {
 
     const now = new Date();
     await this.prisma.tripStopLine.updateMany({
-      where: { stopId: stop.id, orderLineId: { in: dto.lineIds } },
+      where: { stopId: stop.id, orderLineId: { in: inList(dto.lineIds) } },
       data: dto.loaded
         ? { loaded: true, loadedBy: actor.id, loadedAt: now, flagged: false, flagIssue: null, flagReason: null, foundQty: null }
         : { loaded: false, loadedBy: null, loadedAt: null },

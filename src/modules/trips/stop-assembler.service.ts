@@ -14,7 +14,7 @@ export interface StopRequest {
 
 export interface AssembledStop {
   order: DispatchOrder;
-  data: Omit<Prisma.TripStopUncheckedCreateInput, 'tripId'>;
+  data: Omit<Prisma.TripStopUncheckedCreateInput, 'tripId' | 'grandTotal' | 'extraCharges' | 'collectable'> & { grandTotal: Prisma.Decimal; extraCharges: Prisma.Decimal; collectable: Prisma.Decimal };
 }
 
 /**
@@ -81,22 +81,18 @@ export class StopAssemblerService {
       this.orders.findLines(orderIds),
     ]);
 
-    // An order already invoiced keeps its totals, freight included, whatever the new trip's form says
-    const keptFreight = new Map<string, Prisma.Decimal>();
-    for (const order of orders.values()) {
-      if (order.invoiceNo) keptFreight.set(order.orderId, (await this.core.lastInvoicedStop(order.orderId))?.extraCharges ?? ZERO);
-    }
-
     return requests.map((r) => {
       const order = orders.get(r.orderId)!;
       const contact = contacts.get(order.customerId);
-      const extraCharges = keptFreight.get(order.orderId) ?? dec(r.extraCharges ?? 0);
+      // An order already invoiced keeps its totals, its freight among them, whatever the new trip's form says
+      const charges = order.invoiceNo ? order.extraCharges : order.extraCharges.plus(dec(r.extraCharges ?? 0));
       return {
         order,
         data: {
           orderId: order.orderId,
           priority: r.priority,
-          extraCharges,
+          extraCharges: charges,
+          ...this.figures(order, charges),
           orderNo: order.orderNo,
           customerId: order.customerId,
           customerName: order.customerName,
@@ -106,8 +102,6 @@ export class StopAssemblerService {
           customerStateCode: order.placeOfSupply ?? contact?.stateCode ?? null,
           distanceKm: contact?.distanceKm ?? null,
           paymentMode: order.paymentMode ?? 'CREDIT',
-          grandTotal: order.grandTotal,
-          collectable: this.collectable(order, extraCharges),
           isInterState: order.isInterState,
           channel: order.channel,
           seriesPrefix: order.seriesPrefix,
@@ -129,19 +123,30 @@ export class StopAssemblerService {
   }
 
   /**
-   * The order's total as it stands, for a stop snapshotted earlier. Releasing a trip sends the stop's total to compliance,
-   * which books anything above the order's total as other charges, so the snapshot must follow a rate or discount edit.
+   * The orders' totals as they stand, for stops snapshotted earlier: an edit's rate or discount is followed at once, and all of
+   * them are read again at the release, where compliance refuses any other value. One read; an unknown order is not in the answer.
    */
-  async freshTotals(orderId: string, extraCharges: Prisma.Decimal) {
-    const order = (await this.orders.findOrders([orderId])).get(orderId);
-    return order ? { grandTotal: order.grandTotal, collectable: this.collectable(order, extraCharges) } : {};
+  async freshTotals(stops: { orderId: string; extraCharges: Prisma.Decimal }[]) {
+    const orders = await this.orders.findOrders(stops.map((s) => s.orderId));
+    return new Map(
+      stops.flatMap((s) => {
+        const order = orders.get(s.orderId);
+        return order ? [[s.orderId, this.figures(order, s.extraCharges)] as const] : [];
+      }),
+    );
   }
 
-  // COD orders collect the balance plus delivery charges; credit orders collect nothing on the road
-  private collectable(order: DispatchOrder, extraCharges: Prisma.Decimal): Prisma.Decimal {
-    if (order.paymentMode === 'CREDIT') return ZERO;
-    const due = order.grandTotal.plus(extraCharges).minus(order.amountReceived);
-    return due.gt(0) ? due : ZERO;
+  /**
+   * A stop's money with these charges (freight). The invoice rounds its whole value to the rupee, freight included, so the total is
+   * rounded again here by compliance's rule (its invoice-totals.ts, which decides). grandTotal is kept without the charges:
+   * grandTotal + extraCharges is the invoice's value everywhere. A COD stop collects what is left of it; a credit one nothing.
+   */
+  private figures(order: DispatchOrder, charges: Prisma.Decimal) {
+    const value = charges.equals(order.extraCharges)
+      ? order.grandTotal
+      : order.grandTotal.minus(order.roundOff).minus(order.extraCharges).plus(charges).toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
+    const due = value.minus(order.amountReceived);
+    return { grandTotal: value.minus(charges), collectable: order.paymentMode === 'CREDIT' || due.lte(0) ? ZERO : due };
   }
 
   private checklist(lines: DispatchOrderLine[]) {

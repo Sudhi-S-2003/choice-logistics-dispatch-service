@@ -6,10 +6,11 @@ import { OrderEventsConsumer } from './order-events.consumer';
 import { ScanEventsConsumer } from './scan-events.consumer';
 import { TransferEventsConsumer } from './transfer-events.consumer';
 import { DutyMoveGuardService } from './duty-move-guard.service';
+import { StopPapersService } from './stop-papers.service';
 
 @Global()
 @Module({
-  providers: [TripCoreService, StopAssemblerService, InvoiceMintingService, OrderEventsConsumer, ScanEventsConsumer, TransferEventsConsumer, DutyMoveGuardService],
-  exports: [TripCoreService, StopAssemblerService, InvoiceMintingService, DutyMoveGuardService],
+  providers: [TripCoreService, StopAssemblerService, InvoiceMintingService, OrderEventsConsumer, ScanEventsConsumer, TransferEventsConsumer, DutyMoveGuardService, StopPapersService],
+  exports: [TripCoreService, StopAssemblerService, InvoiceMintingService, DutyMoveGuardService, StopPapersService],
 })
 export class TripsModule {}

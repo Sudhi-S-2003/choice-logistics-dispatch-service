@@ -1,8 +1,8 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Pool } from 'pg';
 import { Prisma } from '@prisma/client';
-import { createReadPool, readQuery } from './pg-reader';
+import { inList } from '../../common/utils/bounded';
+import { createReadPool, Pool, readQuery } from './pg-reader';
 
 export interface CustomerContact {
   customerId: string;
@@ -44,8 +44,8 @@ export class CustomerContactReaderService implements OnModuleDestroy {
       this.pool,
       'choice_customer_db',
       `SELECT customer_id, name, phone, address, area, pincode, distance_km, gstin, state_code
-         FROM v_customer_contact WHERE customer_id = ANY($1::text[])`,
-      [ids],
+         FROM v_customer_contact WHERE customer_id = ANY($1::text[]) LIMIT $2`,
+      [inList(ids), ids.length],
     );
     return new Map(
       rows.map((r) => [

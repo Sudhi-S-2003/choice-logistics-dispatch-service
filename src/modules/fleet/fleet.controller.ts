@@ -1,13 +1,15 @@
-import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Post, Put, Body, Param, Query, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { FleetService } from './fleet.service';
 import { VehicleService } from './vehicles.service';
 import {
+  VehicleDatesQueryDto,
   ListVehiclesQueryDto,
   ListYardsQueryDto,
   VehicleHistoryQueryDto,
   CreateYardDto,
-  RenameYardDto,
+  UpdateYardDto,
+  YardReasonDto,
   RelocateVehicleDto,
   CreateVehicleDto,
   UpdateVehicleDto,
@@ -18,8 +20,6 @@ import {
   UpdateVehicleDocumentDto,
   ExpiringDocumentsQueryDto,
 } from './dto/fleet.dto';
-import { PaginationQueryDto } from '../../common/dto/pagination.dto';
-import { CursorPaginationQueryDto } from '../../common/dto/cursor-query.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
@@ -80,7 +80,7 @@ export class FleetController {
 
   @Get('vehicles/:id/maintenance')
   @RequirePermissions(PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.FLEET_MANAGE)
-  async maintenanceHistory(@Param('id', SafeIdPipe) id: string, @Query() query: PaginationQueryDto) {
+  async maintenanceHistory(@Param('id', SafeIdPipe) id: string, @Query() query: VehicleDatesQueryDto) {
     return this.vehicles.maintenanceHistory(id, query);
   }
 
@@ -165,7 +165,7 @@ export class FleetController {
   // Every journey and correction: who, taken from where, parked where, and any location mismatch
   @Get('vehicles/:id/locations')
   @RequirePermissions(PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.FLEET_MANAGE)
-  async locations(@Param('id', SafeIdPipe) id: string, @Query() query: CursorPaginationQueryDto) {
+  async locations(@Param('id', SafeIdPipe) id: string, @Query() query: VehicleDatesQueryDto) {
     return this.fleet.vehicleLocations(id, query);
   }
 
@@ -191,13 +191,21 @@ export class FleetController {
 
   @Put('yards/:id')
   @RequirePermissions(PERMISSIONS.YARD_MANAGE)
-  async renameYard(@CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() dto: RenameYardDto) {
-    return this.fleet.renameYard(actorOf(user), id, dto);
+  async updateYard(@CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() dto: UpdateYardDto) {
+    return this.fleet.updateYard(actorOf(user), id, dto);
   }
 
-  @Delete('yards/:id')
+  @Post('yards/:id/deactivate')
+  @HttpCode(HttpStatus.OK)
   @RequirePermissions(PERMISSIONS.YARD_MANAGE)
-  async removeYard(@CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string) {
-    return this.fleet.removeYard(actorOf(user), id);
+  async deactivateYard(@CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() dto: YardReasonDto) {
+    return this.fleet.deactivateYard(actorOf(user), id, dto);
+  }
+
+  @Post('yards/:id/reinstate')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.YARD_MANAGE)
+  async reinstateYard(@CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() dto: YardReasonDto) {
+    return this.fleet.reinstateYard(actorOf(user), id, dto);
   }
 }

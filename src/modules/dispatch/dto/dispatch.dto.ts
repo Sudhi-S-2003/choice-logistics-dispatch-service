@@ -10,10 +10,12 @@ import {
   ValidateNested,
   Min,
   Max,
+  MaxLength,
+  Matches,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
+import { BadRequestException } from '@nestjs/common';
 import { TripStatus } from '@prisma/client';
-import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
 import { CursorPaginationQueryDto } from '../../../common/dto/cursor-query.dto';
 import { BusinessDate, CsvIn, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
 
@@ -68,7 +70,7 @@ export class CreateTripDto {
   stops: ManifestStopDto[];
 }
 
-const TRIP_SORT = ['createdAt', 'status'] as const;
+const TRIP_SORT = ['createdAt'] as const;
 const STAGING_SORT = ['createdAt', 'grandTotal', 'orderNo'] as const;
 
 export class ListTripsQueryDto extends CursorPaginationQueryDto {
@@ -81,6 +83,10 @@ export class ListTripsQueryDto extends CursorPaginationQueryDto {
 
   @FilterId()
   vehicleId?: string;
+
+  // The trips an order is on, or was on before it moved
+  @FilterId()
+  orderId?: string;
 
   // Matches trip number or route name
   @SearchText()
@@ -101,10 +107,11 @@ export class ListTripsQueryDto extends CursorPaginationQueryDto {
 }
 
 /**
- * The override dialogs always list open trips, newest first, so status and sort are refused rather than ignored. page and
- * limit page the trips; addablePage and addableLimit page the orders that can be added (addableLimit defaults to limit).
+ * The override dialogs always list open trips, newest first, so status and sort are refused rather than ignored. page, limit
+ * and cursor page the trips; addablePage, addableLimit and addableCursor page the orders that can be added (addableLimit
+ * defaults to limit).
  */
-export class OverrideOptionsQueryDto extends PaginationQueryDto {
+export class OverrideOptionsQueryDto extends CursorPaginationQueryDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -118,6 +125,19 @@ export class OverrideOptionsQueryDto extends PaginationQueryDto {
   @Min(1)
   @Max(100)
   addableLimit?: number;
+
+  /** The addable orders' `addableNextCursor`; with addablePage it is refused. */
+  @IsOptional()
+  @Transform(({ value, obj }) => {
+    if (value !== undefined && obj?.addablePage !== undefined) {
+      throw new BadRequestException({ error: 'CURSOR_WITH_PAGE', message: 'Send addablePage or addableCursor, not both' });
+    }
+    return value;
+  })
+  @IsString()
+  @MaxLength(512)
+  @Matches(/^[A-Za-z0-9_-]+$/)
+  addableCursor?: string;
 
   @FilterId()
   driverId?: string;
@@ -137,7 +157,7 @@ export class OverrideOptionsQueryDto extends PaginationQueryDto {
   to?: string;
 }
 
-export class ListStagingQueryDto extends PaginationQueryDto {
+export class ListStagingQueryDto extends CursorPaginationQueryDto {
   // Matches order number, invoice number or customer name
   @SearchText()
   search?: string;

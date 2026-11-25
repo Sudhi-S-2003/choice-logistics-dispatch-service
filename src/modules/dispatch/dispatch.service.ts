@@ -1,18 +1,21 @@
-import { Injectable, NotFoundException, ConflictException, ForbiddenException, UnprocessableEntityException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, ConflictException, ForbiddenException, UnprocessableEntityException } from '@nestjs/common';
 import { Prisma, TripStatus, Vehicle, VehicleStatus } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
-import { OrderReaderService, DispatchOrder } from '../../infrastructure/readers/order-reader.service';
+import { DispatchOrder, OrderPageFilter, orderPosition, OrderReaderService } from '../../infrastructure/readers/order-reader.service';
 import { StaffMember, StaffReaderService, shortName } from '../../infrastructure/readers/staff-reader.service';
 import { ComplianceReaderService } from '../../infrastructure/readers/compliance-reader.service';
-import { LIVE_STOP_COUNT, TripCoreService, TripDetail } from '../trips/trip-core.service';
+import { openTripCountSql, openTripPageSql, openTripsSql, transfersInTransitSql } from '../trips/open-trips';
+import { TripCoreService, TripDetail } from '../trips/trip-core.service';
 import { DutyMoveGuardService } from '../trips/duty-move-guard.service';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { MoveTripDutyDto } from '../security/dto/security.dto';
 import { StopAssemblerService } from '../trips/stop-assembler.service';
-import { InvoiceMintingService, MintedInvoice } from '../trips/invoice-minting.service';
+import { invoicedFigures, InvoiceMintingService, MintedInvoice } from '../trips/invoice-minting.service';
+import { Paper, StopPapersService } from '../trips/stop-papers.service';
 import {
   CreateTripDto,
   ListTripsQueryDto,
+  MAX_STOPS_PER_TRIP,
   OverrideOptionsQueryDto,
   ListStagingQueryDto,
   ResequenceTripDto,
@@ -20,7 +23,6 @@ import {
   RemoveStopDto,
   MoveStopDto,
 } from './dto/dispatch.dto';
-import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
 import {
   ACTIVE_TRIP_STATUSES,
   ASSIGNABLE_ORDER_STATUSES,
@@ -34,13 +36,19 @@ import {
 } from '../../common/constants/business.constants';
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import { toNumber } from '../../common/utils/money.util';
-import { keysetList } from '../../common/dto/cursor-query.dto';
-import { dateRange, orderByStable, searchAcross } from '../../common/dto/list-query';
+import { boundedList } from '../../common/dto/bounded-list';
+import { compositeKeyset, CursorPaginationQueryDto, isInstant } from '../../common/dto/cursor-query.dto';
+import { dateRange, searchAcross } from '../../common/dto/list-query';
+import { inList } from '../../common/utils/bounded';
 import { countOf } from '../../common/utils/plural.util';
 import { readPapersInForce } from '../fleet/vehicle-papers';
 
 // Vehicles, open trips and vehicles in transit offered by the assign dialog
 const FLEET_LIMIT = 500;
+// The stops of one trip: MAX_STOPS_PER_TRIP at once, and those added to it on the road
+const MAX_STOPS_ON_TRIP = MAX_STOPS_PER_TRIP * 10;
+// The trips one order was put on, the newest of them (orderId filter)
+const MAX_ORDER_TRIPS = 100;
 
 export interface Actor {
   id: string;
@@ -64,6 +72,7 @@ export class DispatchService {
     private readonly minting: InvoiceMintingService,
     private readonly dutyMoves: DutyMoveGuardService,
     private readonly complianceView: ComplianceReaderService,
+    private readonly papers: StopPapersService,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -72,13 +81,20 @@ export class DispatchService {
 
   /** Verified delivery orders not yet on a truck, and invoiced orders returned to the depot. */
   async getStaging(companyId: string, query: ListStagingQueryDto) {
-    const page = await this.orders.pageOrders(companyId, ASSIGNABLE_ORDER_STATUSES, true, { ...this.orderFilter(query), unassignedOnly: true }, query.skip, query.limit);
-    return buildPaginatedResponse(await this.annotate(page.items), page.total, query.page, query.limit);
+    return this.orderPage(companyId, ASSIGNABLE_ORDER_STATUSES, true, { ...this.orderFilter(query), unassignedOnly: true }, query);
   }
 
   async getCounterPickups(companyId: string, query: ListStagingQueryDto) {
-    const page = await this.orders.pageOrders(companyId, ['VERIFIED', 'LOAD_CHECKED'], false, this.orderFilter(query), query.skip, query.limit);
-    return buildPaginatedResponse(await this.annotate(page.items), page.total, query.page, query.limit);
+    return this.orderPage(companyId, ['VERIFIED', 'LOAD_CHECKED'], false, this.orderFilter(query), query);
+  }
+
+  /** A page of order-sales' orders, by number or by cursor on the list's whole order (priority, wanted by, the sort, id). */
+  private async orderPage(companyId: string, statuses: string[], deliveryRequired: boolean, filter: OrderPageFilter, query: CursorPaginationQueryDto) {
+    const ks = compositeKeyset(query, filter.sortBy, filter.sortOrder, 3);
+    const found = await this.orders.pageOrders(companyId, statuses, deliveryRequired, filter, ks.position, ks.take, ks.skip);
+    return ks.respond(found.map((o) => ({ id: o.orderId, values: orderPosition(o, filter.sortBy) })), await this.annotate(found.slice(0, query.limit)), (take) =>
+      this.orders.countOrders(companyId, statuses, deliveryRequired, filter, take),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -87,28 +103,28 @@ export class DispatchService {
 
   async listTrips(companyId: string, query: ListTripsQueryDto) {
     const where = this.tripWhere(companyId, query);
+    if (query.orderId) {
+      // Its trips first, by trip_stops (orderId, status): a handful, where a walk of the trips in date order would read them all
+      const stops = await this.prisma.tripStop.findMany({ where: { orderId: query.orderId }, orderBy: { id: 'desc' }, select: { tripId: true }, take: MAX_ORDER_TRIPS });
+      where.id = { in: inList(stops.map((s) => s.tripId)) };
+    }
 
-    // Keyset beside page (AGENT.md §3.3) on (createdAt, id), index [companyId, createdAt desc, id desc]; the status
-    // sort pages by number only
-    const ks = keysetList(query, query.sortBy, query.sortOrder, query.sortBy === 'createdAt' ? 'date' : null);
-    const [found, total] = await Promise.all([
-      this.prisma.deliveryTrip.findMany({
-        where: { AND: [where, ks.where] },
-        include: { vehicle: true, _count: LIVE_STOP_COUNT },
-        skip: ks.skip,
-        take: ks.take,
-        orderBy: query.sortBy === 'createdAt' ? ks.orderBy : orderByStable(query.sortBy, query.sortOrder),
-      }),
-      ks.byCursor ? null : this.prisma.deliveryTrip.count({ where }),
-    ]);
-    const trips = ks.pageRows(found);
-    const names = await this.staff.namesOf(trips.flatMap((t) => [t.driverId, t.collectorId]));
+    // By cursor or to a fixed depth on (createdAt, id), each filter on its own index; several statuses one range each
+    const { rows: trips, pagination, nextCursor } = await boundedList(
+      query,
+      { sortBy: query.sortBy, sortOrder: query.sortOrder, date: true },
+      where,
+      (args) => this.prisma.deliveryTrip.findMany({ ...args, include: { vehicle: true } }),
+      (args) => this.prisma.deliveryTrip.count(args),
+      { each: (query.status ?? []).map((status) => ({ status: status as TripStatus })), keys: (args) => this.prisma.deliveryTrip.findMany({ ...args, select: { id: true, createdAt: true } }) },
+    );
+    const [names, stops] = await Promise.all([this.staff.namesOf(trips.flatMap((t) => [t.driverId, t.collectorId])), this.core.liveStopCounts(trips.map((t) => t.id))]);
     const items = trips.map((t) => ({
-      ...this.core.toTripSummary(t),
+      ...this.core.toTripSummary(t, stops.get(t.id) ?? 0),
       driverName: names.get(t.driverId) ?? null,
       collectorName: t.collectorId ? (names.get(t.collectorId) ?? null) : null,
     }));
-    return ks.respond(found, items, total);
+    return { items, pagination, nextCursor };
   }
 
   async getTrip(id: string, companyId: string) {
@@ -123,26 +139,28 @@ export class DispatchService {
    * worker obtained later reaches the order instead (order-sales stamps it from compliance's document_minted event), so a
    * stop still without one reads the order's through v_dispatch_orders, for the same invoice only. Null when neither has one.
    */
-  async withDocuments<S extends { orderId: string; invoiceNo: string | null; irn: string | null; ewbNo: string | null }>(stops: S[]): Promise<S[]> {
+  async withDocuments<S extends { orderId: string; invoiceNo: string | null; irn: string | null; ewbNo: string | null; papersMissing: Paper[] }>(stops: S[]): Promise<S[]> {
     const lacking = stops.filter((s) => s.invoiceNo && (!s.irn || !s.ewbNo));
     if (lacking.length === 0) return stops;
     const documents = await this.orders.documentsOf(lacking.map((s) => s.orderId));
     return stops.map((s) => {
       const held = documents.get(s.orderId);
       if (!s.invoiceNo || !held || held.invoiceNo !== s.invoiceNo) return s;
-      return { ...s, irn: s.irn ?? held.irn, ewbNo: s.ewbNo ?? held.ewbNo };
+      const irn = s.irn ?? held.irn;
+      const ewbNo = s.ewbNo ?? held.ewbNo;
+      return { ...s, irn, ewbNo, papersMissing: s.papersMissing.filter((p) => !(p === 'IRN' && irn) && !(p === 'EWAY_BILL' && ewbNo)) };
     });
   }
 
   /**
    * Whether each stop's invoice needs an e-Way Bill, by compliance's rule (documents.service.ts commit()), and the bill's
    * status. A stop with its invoice (released, or returned to the depot keeping it) reads v_live_order_documents for that
-   * invoice: no e-Way Bill row means none is needed. A stop not yet invoiced is needed when its order's total is above the
-   * book's v_system_settings eway_threshold, with no status yet. Every trip stop is a delivery order, and a release never
+   * invoice: no e-Way Bill row means none is needed. A stop not yet invoiced is needed when its invoice's value, freight
+   * included, will be above the book's v_system_settings eway_threshold, with no status yet. Every trip stop is a delivery order, and a release never
    * brings a number in from Tally, so neither of compliance's exceptions applies here. Null when the compliance reader is
    * off (COMPLIANCE_READ_DATABASE_URL unset), unreachable, or holds no standing invoice of that number.
    */
-  async withEwayBill<S extends { orderId: string; invoiceNo: string | null; grandTotal: number }>(
+  async withEwayBill<S extends { orderId: string; invoiceNo: string | null; grandTotal: number; extraCharges: number }>(
     companyId: string,
     stops: S[],
   ): Promise<Array<S & { ewayBillNeeded: boolean | null; ewayStatus: string | null }>> {
@@ -159,7 +177,7 @@ export class DispatchService {
         return { ...s, ewayBillNeeded: held.ewayStatus !== null, ewayStatus: held.ewayStatus };
       }
       if (!threshold) return { ...s, ...notKnown };
-      return { ...s, ewayBillNeeded: new Prisma.Decimal(s.grandTotal).greaterThan(threshold), ewayStatus: null };
+      return { ...s, ewayBillNeeded: new Prisma.Decimal(s.grandTotal).plus(s.extraCharges).greaterThan(threshold), ewayStatus: null };
     });
   }
 
@@ -183,19 +201,9 @@ export class DispatchService {
       // Vehicles in service only: a retired one cannot take a trip
       this.prisma.vehicle.findMany({ where: { active: true }, include: { currentYard: true }, orderBy: [{ regNumber: 'asc' }, { id: 'asc' }], take: FLEET_LIMIT }),
       this.staff.activeStaff(),
-      // Open trips and vehicles in transit: bounded by the fleet, capped as the vehicles are
-      this.prisma.deliveryTrip.findMany({
-        where: { status: { in: ACTIVE_TRIP_STATUSES } },
-        select: { id: true, tripNumber: true, status: true, vehicleId: true, driverId: true },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        take: FLEET_LIMIT,
-      }),
-      this.prisma.vehicleTransfer.findMany({
-        where: { status: 'IN_TRANSIT' },
-        select: { id: true, challanNo: true, vehicleId: true },
-        orderBy: [{ dispatchedAt: 'desc' }, { id: 'desc' }],
-        take: FLEET_LIMIT,
-      }),
+      // Open trips and vehicles in transit: bounded by the fleet, capped as the vehicles are, each on its partial index
+      this.prisma.$queryRaw<{ id: string; tripNumber: string; status: TripStatus; vehicleId: string; driverId: string }[]>(openTripsSql(FLEET_LIMIT)),
+      this.prisma.$queryRaw<{ id: string; challanNo: string; vehicleId: string }[]>(transfersInTransitSql(FLEET_LIMIT)),
     ]);
     const tripSummary = (t: (typeof activeTrips)[number] | undefined) => (t ? { tripId: t.id, tripNumber: t.tripNumber, status: t.status } : null);
     // Papers that have run out (insurance, fitness, permit...): the assign dialog warns before the vehicle goes out
@@ -252,16 +260,15 @@ export class DispatchService {
       throw new NotFoundException({ error: ERROR_CODES.DRIVER_NOT_FOUND, message: `Driver ${dto.driverId} does not exist` });
     }
     this.assertCollector(collectorId, collectorId ? people.get(collectorId) : undefined, driver, companyId);
-    if (dto.stagingBayId) {
-      const bay = await this.prisma.yard.findFirst({ where: { id: dto.stagingBayId, kind: 'STAGING_BAY', active: true } });
-      if (!bay) throw new NotFoundException({ error: ERROR_CODES.YARD_NOT_FOUND, message: `Staging bay ${dto.stagingBayId} does not exist` });
-    }
 
     const stops = await this.assembler.assemble(companyId, dto.stops);
     const driverName = shortName(driver.name);
     const collectorName = collectorId ? shortName(people.get(collectorId)!.name) : null;
 
     const trip = await this.prisma.$transaction(async (tx) => {
+      if (dto.stagingBayId && !(await this.core.holdYard(tx, dto.stagingBayId, 'STAGING_BAY'))) {
+        throw new NotFoundException({ error: ERROR_CODES.YARD_NOT_FOUND, message: `Staging bay ${dto.stagingBayId} does not exist` });
+      }
       await this.core.assertFree(tx, vehicle, { id: driver.id, name: driverName });
       const tripNumber = await this.core.nextTripNumber(tx, companyId);
       const created = await tx.deliveryTrip.create({
@@ -372,6 +379,7 @@ export class DispatchService {
         where: { tripId: trip.id, status: { in: LIVE_STOP_STATUSES } },
         select: { orderId: true },
         orderBy: [{ priority: 'asc' }, { id: 'asc' }],
+        take: MAX_STOPS_ON_TRIP,
       });
       await this.core.publish(tx, KAFKA_EVENTS.TRIP_DRIVER_CHANGED, trip.id, {
         tripId: trip.id,
@@ -384,7 +392,8 @@ export class DispatchService {
 
   /**
    * Step 3 (One-click release): only a load-checked trip. Mints invoice / IRN / e-Way Bill per stop, in stop order, and
-   * frees the driver to depart. An order returned to the depot keeps its documents: only Part B follows the goods.
+   * frees the driver to depart. An order returned to the depot keeps its documents: only Part B follows the goods. Every order
+   * still to invoice is checked first (no expired stock), so a refusal leaves no number behind.
    */
   async releaseTrip(actor: Actor, token: string, tripId: string, companyId: string) {
     const trip = await this.core.findCompanyTripOrThrow(tripId, companyId);
@@ -404,8 +413,11 @@ export class DispatchService {
       });
     }
 
+    const toInvoice = liveStops.filter((s) => !s.invoiceNo);
+    const [fresh] = await Promise.all([this.assembler.freshTotals(toInvoice), this.minting.assertReleasable(token, trip.companyId, toInvoice.map((s) => s.orderId))]);
+    const priced = liveStops.map((s) => ({ ...s, ...fresh.get(s.orderId) }));
     const minted: MintedInvoice[] = [];
-    for (const stop of liveStops) {
+    for (const stop of priced) {
       minted.push(await this.minting.mintForStop(token, trip.companyId, stop, trip.vehicle));
     }
     const names = await this.staff.namesOf([trip.driverId]);
@@ -413,13 +425,14 @@ export class DispatchService {
     const releasedAt = new Date();
     const released = await this.prisma.$transaction(async (tx) => {
       for (const m of minted) {
-        const stop = liveStops.find((s) => s.id === m.stopId)!;
+        const stop = priced.find((s) => s.id === m.stopId)!;
         await tx.tripStop.update({
           where: { id: m.stopId },
           data: {
             invoiceNo: m.invoiceNo,
             einvoice: m.einvoice ?? Prisma.JsonNull,
             ewayBill: m.ewayBill ?? Prisma.JsonNull,
+            ...invoicedFigures(stop, m),
           },
         });
         await this.auditMinted(tx, actor.id, trip, stop, m, `released on ${trip.tripNumber} stop ${stop.priority} on ${trip.vehicle.regNumber}`, `out again on ${trip.tripNumber} stop ${stop.priority} on ${trip.vehicle.regNumber}, no new invoice`);
@@ -514,7 +527,7 @@ export class DispatchService {
         await tx.tripStop.update({ where: { id: byOrder.get(s.orderId)!.id }, data: { priority: s.priority } });
       }
       await tx.tripOverrideLog.create({
-        data: { tripId: trip.id, action: 'RESEQUENCE', reason: dto.reason?.trim() || 'Stops re-sequenced', byUserId: actor.id },
+        data: { companyId: trip.companyId, tripId: trip.id, action: 'RESEQUENCE', reason: dto.reason?.trim() || 'Stops re-sequenced', byUserId: actor.id },
       });
       await this.core.publish(tx, KAFKA_EVENTS.STOPS_RESEQUENCED, trip.id, {
         tripId: trip.id,
@@ -530,42 +543,46 @@ export class DispatchService {
   // ---------------------------------------------------------------------------
 
   /**
-   * What the override dialogs offer: open trips a stop can move to, paged by page and limit, and the orders that can be
-   * added, paged on their own by addablePage and addableLimit (the trips' limit when not given).
+   * What the override dialogs offer: open trips a stop can move to, paged by page or cursor and limit, and the orders that
+   * can be added, paged on their own by addablePage or addableCursor and addableLimit (the trips' limit when not given).
    */
   async overrideOptions(companyId: string, query: OverrideOptionsQueryDto) {
-    const where: Prisma.DeliveryTripWhereInput = { ...this.tripWhere(companyId, query), status: { in: ACTIVE_TRIP_STATUSES } };
-    const addablePage = query.addablePage ?? 1;
-    const addableLimit = query.addableLimit ?? query.limit;
-    const [trips, total, addable] = await Promise.all([
-      this.prisma.deliveryTrip.findMany({
-        where,
-        include: { vehicle: true, _count: LIVE_STOP_COUNT },
-        skip: query.skip,
-        take: query.limit,
-        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
-      }),
-      this.prisma.deliveryTrip.count({ where }),
-      this.orders.pageOrders(
-        companyId,
-        ASSIGNABLE_ORDER_STATUSES,
-        true,
-        { sortBy: 'createdAt', sortOrder: 'asc', unassignedOnly: true },
-        (addablePage - 1) * addableLimit,
-        addableLimit,
-      ),
+    const ks = compositeKeyset(query, 'createdAt', 'desc', 1);
+    const after = ks.position ? { createdAt: String(ks.position.values[0]), id: ks.position.id } : null;
+    if (after && !isInstant(after.createdAt)) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
+    const filter = { driverId: query.driverId, vehicleId: query.vehicleId, search: query.search, range: dateRange(query.from, query.to) };
+    const addableQuery = Object.assign(new CursorPaginationQueryDto(), { page: query.addablePage ?? 1, limit: query.addableLimit ?? query.limit, cursor: query.addableCursor });
+    const [keys, addable] = await Promise.all([
+      this.prisma.$queryRaw<{ id: string; createdAt: Date }[]>(openTripPageSql(companyId, filter, after, ks.take, ks.skip)),
+      this.orderPage(companyId, ASSIGNABLE_ORDER_STATUSES, true, { sortBy: 'createdAt', sortOrder: 'asc', unassignedOnly: true }, addableQuery),
     ]);
+    const ids = keys.slice(0, query.limit).map((k) => k.id);
+    const [found, stops] = await Promise.all([
+      this.prisma.deliveryTrip.findMany({ where: { id: { in: inList(ids) } }, include: { vehicle: true }, take: ids.length }),
+      this.core.liveStopCounts(ids),
+    ]);
+    const byId = new Map(found.map((t) => [t.id, t]));
+    const trips = ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
     const names = await this.staff.namesOf(trips.flatMap((t) => [t.driverId, t.collectorId]));
     const items = trips.map((t) => ({
-      ...this.core.toTripSummary(t),
+      ...this.core.toTripSummary(t, stops.get(t.id) ?? 0),
       driverName: names.get(t.driverId) ?? null,
       collectorName: t.collectorId ? (names.get(t.collectorId) ?? null) : null,
       onRoad: t.status === TripStatus.OUT_FOR_DELIVERY,
       // A trip still at the gate checks a moved stop itself
       goesThroughGate: PRE_RELEASE_STATUSES.includes(t.status),
     }));
-    const added = buildPaginatedResponse(await this.annotate(addable.items), addable.total, addablePage, addableLimit);
-    return { ...buildPaginatedResponse(items, total, query.page, query.limit), addable: added.items, addableTotal: addable.total, addablePagination: added.pagination };
+    return {
+      ...(await ks.respond(
+        keys.map((k) => ({ id: k.id, values: [k.createdAt.toISOString()] })),
+        items,
+        async (take) => (await this.prisma.$queryRaw<{ n: number }[]>(openTripCountSql(companyId, filter, take)))[0].n,
+      )),
+      addable: addable.items,
+      addableTotal: addable.pagination.totalItems,
+      addablePagination: addable.pagination,
+      addableNextCursor: addable.nextCursor,
+    };
   }
 
   private assertOnRoad(trip: { tripNumber: string; status: TripStatus }) {
@@ -574,15 +591,16 @@ export class DispatchService {
     }
   }
 
-  /** An undelivered stop on a trip that is on the road. */
-  private async undeliveredStop(orderId: string, companyId: string) {
+  /** An undelivered stop on a trip that is on the road; or, when asked, one whose papers are pending on a trip that is released. */
+  private async undeliveredStop(orderId: string, companyId: string, orPapersPending = false) {
     const stop = await this.core.findLiveStop(orderId);
     if (!stop) throw new ConflictException({ error: ERROR_CODES.NOT_ON_ROAD, message: 'This order is not on a trip that is on the road.' });
     this.core.assertStopInCompany(stop, companyId);
     if (stop.status === 'DELIVERED') {
       throw new ConflictException({ error: ERROR_CODES.ALREADY_DELIVERED, message: `${stop.orderNo} was already delivered.` });
     }
-    if (stop.trip.status !== TripStatus.OUT_FOR_DELIVERY) {
+    const held = orPapersPending && stop.trip.status === TripStatus.STAGED && (await this.papers.check([stop]))[0].missing.length > 0;
+    if (stop.trip.status !== TripStatus.OUT_FOR_DELIVERY && !held) {
       throw new ConflictException({ error: ERROR_CODES.NOT_ON_ROAD, message: `${stop.orderNo} is not on a trip that is on the road.` });
     }
     return stop;
@@ -605,12 +623,9 @@ export class DispatchService {
     const priority = this.nextPriority(trip.stops);
     const [assembled] = await this.assembler.assemble(trip.companyId, [{ orderId: dto.orderId, priority, extraCharges: dto.extraCharges }]);
     const { lines, ...stopData } = assembled.data;
-    const minted = await this.minting.mintForStop(
-      token,
-      trip.companyId,
-      { ...stopData, invoiceNo: stopData.invoiceNo ?? null, grandTotal: assembled.order.grandTotal, extraCharges: new Prisma.Decimal(stopData.extraCharges as Prisma.Decimal) },
-      trip.vehicle,
-    );
+    const { grandTotal, extraCharges, collectable } = stopData;
+    const money = { paymentMode: stopData.paymentMode, grandTotal, extraCharges, collectable };
+    const minted = await this.minting.mintForStop(token, trip.companyId, { ...stopData, ...money, invoiceNo: stopData.invoiceNo ?? null }, trip.vehicle);
 
     const now = new Date();
     const reg = trip.vehicle.regNumber;
@@ -628,11 +643,12 @@ export class DispatchService {
           invoiceNo: minted.invoiceNo,
           einvoice: minted.einvoice ?? Prisma.JsonNull,
           ewayBill: minted.ewayBill ?? Prisma.JsonNull,
+          ...invoicedFigures(money, minted),
           statusNote: reason,
           lines: { create: checklist },
         },
       });
-      await tx.tripOverrideLog.create({ data: { tripId: trip.id, orderId: dto.orderId, action: 'ADD_STOP', reason, byUserId: actor.id } });
+      await tx.tripOverrideLog.create({ data: { companyId: trip.companyId, tripId: trip.id, orderId: dto.orderId, action: 'ADD_STOP', reason, byUserId: actor.id } });
       const entry = { actorId: actor.id, companyId: trip.companyId, tripId: trip.id, orderId: dto.orderId };
       await this.core.audit(tx, { ...entry, action: 'LOADED_OUTSIDE_GATE', detail: `Loaded on ${reg} (${trip.tripNumber} stop ${priority}) outside the gate check; confirmed by ${supervisor}: ${reason}` });
       await this.auditMinted(tx, actor.id, trip, created, minted, `added to ${trip.tripNumber} stop ${priority} on ${reg} by the supervisor`, `added to ${trip.tripNumber} stop ${priority} on ${reg}, no new invoice`);
@@ -676,10 +692,14 @@ export class DispatchService {
     };
   }
 
-  /** An undelivered stop comes back to the depot. It keeps its invoice, IRN and e-Way Bill, and its stock stays billed. */
+  /**
+   * An undelivered stop comes back to the depot. It keeps its invoice, IRN and e-Way Bill, and its stock stays billed. From a trip
+   * on the road; and from one released and waiting, only a stop whose papers are pending, so one refused document does not hold
+   * the truck, its driver and the other stops for good.
+   */
   async removeStop(actor: Actor, orderId: string, companyId: string, dto: RemoveStopDto) {
     const reason = this.core.requireReason(dto.reason);
-    const stop = await this.undeliveredStop(orderId, companyId);
+    const stop = await this.undeliveredStop(orderId, companyId, true);
     const names = await this.staff.namesOf([actor.id]);
     const irn = (stop.einvoice as { irn?: string } | null)?.irn;
     const ewb = (stop.ewayBill as { ewbNo?: string } | null)?.ewbNo;
@@ -687,7 +707,7 @@ export class DispatchService {
     await this.prisma.$transaction(async (tx) => {
       await tx.tripStop.update({ where: { id: stop.id }, data: { status: 'RETURNED_TO_DEPOT', statusNote: reason } });
       await tx.tripOverrideLog.create({
-        data: { tripId: stop.tripId, orderId, action: 'REMOVE_STOP', reason, byUserId: actor.id },
+        data: { companyId: stop.trip.companyId, tripId: stop.tripId, orderId, action: 'REMOVE_STOP', reason, byUserId: actor.id },
       });
       await this.core.audit(tx, {
         action: 'STOP_REMOVED',
@@ -795,7 +815,7 @@ export class DispatchService {
         await this.core.moveStatus(tx, target, TripStatus.LOADING, { loadCheckedAt: null, loadCheckedBy: null });
       }
       await tx.tripOverrideLog.create({
-        data: { tripId: stop.tripId, orderId, action: 'MOVE_STOP', toTripId: target.id, reason, byUserId: actor.id },
+        data: { companyId: stop.trip.companyId, tripId: stop.tripId, orderId, action: 'MOVE_STOP', toTripId: target.id, reason, byUserId: actor.id },
       });
       const entry = { actorId: actor.id, companyId, tripId: target.id, orderId };
       await this.core.audit(tx, {
@@ -819,7 +839,8 @@ export class DispatchService {
         by: actor.id,
         // The driver of the trip the order moved to
         driverId: target.driverId,
-        ...(minted?.partB ? { ewayBill: minted.ewayBill } : {}),
+        // Only a bill with its number: the order keeps one it got meanwhile
+        ...(minted?.partB && minted.ewbNo ? { ewayBill: minted.ewayBill } : {}),
       });
     });
 
@@ -839,12 +860,12 @@ export class DispatchService {
 
   // ---------------------------------------------------------------------------
 
-  private tripWhere(companyId: string, query: ListTripsQueryDto | OverrideOptionsQueryDto): Prisma.DeliveryTripWhereInput {
+  private tripWhere(companyId: string, query: ListTripsQueryDto): Prisma.DeliveryTripWhereInput {
     const createdAt = dateRange(query.from, query.to);
     const or = searchAcross(query.search, ['tripNumber', 'routeName']);
     return {
       companyId,
-      ...('status' in query && query.status?.length ? { status: { in: query.status as TripStatus[] } } : {}),
+      ...(query.status?.length ? { status: { in: query.status as TripStatus[] } } : {}),
       ...(query.driverId ? { driverId: query.driverId } : {}),
       ...(query.vehicleId ? { vehicleId: query.vehicleId } : {}),
       ...(createdAt ? { createdAt } : {}),
@@ -880,8 +901,10 @@ export class DispatchService {
 
   private async annotate(orders: DispatchOrder[]) {
     const live = await this.prisma.tripStop.findMany({
-      where: { orderId: { in: orders.map((o) => o.orderId) }, status: { in: ['PENDING', 'RECHECK'] }, trip: { status: { in: PRE_RELEASE_STATUSES } } },
+      where: { orderId: { in: inList(orders.map((o) => o.orderId)) }, status: { in: ['PENDING', 'RECHECK'] }, trip: { status: { in: PRE_RELEASE_STATUSES } } },
       select: { orderId: true, trip: { select: { id: true, tripNumber: true } } },
+      orderBy: { orderId: 'asc' },
+      take: orders.length, // An order is on one open trip at most
     });
     const onTrip = new Map(live.map((s) => [s.orderId, s.trip]));
     return orders.map((o) => ({
@@ -934,7 +957,7 @@ export class DispatchService {
         orderNo: s.orderNo,
         customerId: s.customerId,
         invoiceNo: s.invoiceNo,
-        // Invoice value includes delivery charges added at staging
+        // The invoice's value, freight included, as compliance numbered it
         grandTotal: toNumber(s.grandTotal.plus(s.extraCharges)),
         extraCharges: toNumber(s.extraCharges),
         isInterState: s.isInterState,
@@ -942,8 +965,9 @@ export class DispatchService {
         paymentMode: s.paymentMode,
         // Already invoiced on an earlier trip: no new bill, no new invoice e-mail, no credit charge
         reused: reused.has(s.orderId),
-        einvoice: s.einvoice,
-        ewayBill: s.ewayBill,
+        // Documents issued, not those still waited for
+        einvoice: (s.einvoice as { irn?: string } | null)?.irn ? s.einvoice : null,
+        ewayBill: (s.ewayBill as { ewbNo?: string } | null)?.ewbNo ? s.ewayBill : null,
       })),
     });
   }

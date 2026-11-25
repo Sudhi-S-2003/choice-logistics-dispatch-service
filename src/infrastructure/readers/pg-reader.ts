@@ -2,8 +2,17 @@ import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Pool, types } from 'pg';
 import { ERROR_CODES } from '../../common/constants/business.constants';
 
-// Prisma DateTime columns are timestamp(3) without time zone holding UTC: parse them as UTC
-types.setTypeParser(1114, (value: string) => new Date(`${value.replace(' ', 'T')}Z`));
+/*
+ * The pg-reader pattern (P9, choice-doc plans/DATES-AND-TIME.md section 12), the same in every service:
+ *  - DATE (1082) stays YYYY-MM-DD text: a business date is never a JS Date (pg would make it local midnight).
+ *  - timestamptz (1184) is a Date, by pg's own parser, which reads the offset: an instant.
+ *  - timestamp without time zone (1114), which no view should return once every instant is timestamptz, is read as the UTC
+ *    it holds, never as the machine's local time.
+ *  - Instants are passed to SQL as ISO strings with ::timestamptz.
+ * The parsers belong to the pg module, so they hold for every pool in the process.
+ */
+types.setTypeParser(types.builtins.DATE, (value: string) => value);
+types.setTypeParser(types.builtins.TIMESTAMP, (value: string) => new Date(`${value.replace(' ', 'T')}Z`));
 
 /**
  * Read-only pg pool onto another service's contract views (AGENT.md §3.5).
@@ -37,3 +46,5 @@ export async function readQuery<T>(pool: Pool, source: string, sql: string, para
     });
   }
 }
+
+export { Pool };

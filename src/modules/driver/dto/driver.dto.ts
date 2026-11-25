@@ -15,13 +15,20 @@ import {
 import { Type } from 'class-transformer';
 import { TripStatus } from '@prisma/client';
 import { COLLECTION_MODES } from '../../../common/constants/business.constants';
-import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
+import { CursorPaginationQueryDto } from '../../../common/dto/cursor-query.dto';
 import { BusinessDate, CsvIn, SAFE_ID } from '../../../common/dto/list-query';
 
-export class MyTripsQueryDto extends PaginationQueryDto {
+export class MyTripsQueryDto extends CursorPaginationQueryDto {
   // Defaults to everything but cancelled trips, newest first
   @CsvIn(Object.values(TripStatus))
   status?: string[];
+
+  // The day the trip was made for the driver (createdAt), as on the dispatch desk; inclusive business dates
+  @BusinessDate()
+  from?: string;
+
+  @BusinessDate()
+  to?: string;
 }
 
 export class StartTripDto {

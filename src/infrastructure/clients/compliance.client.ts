@@ -12,6 +12,8 @@ export interface GenerateDocumentsRequest {
   buyerStateCode: string | null;
   distanceKm: number;
   vehicleNo: string;
+  // The trip's freight, and the invoice's value with it, rounded to the rupee: compliance refuses another total
+  otherCharges: number;
   totalValue: number;
 }
 
@@ -22,6 +24,11 @@ export interface GeneratedDocuments {
   // PENDING_RETRY means the number exists and the retry worker is still obtaining the IRN or e-Way Bill
   einvoiceStatus: string;
   ewayBillStatus: string;
+  ewayBillId: string | null;
+  ewayBillVehicleNo: string | null;
+  otherCharges: number;
+  roundOff: number;
+  invoiceValue: number;
 }
 
 /**
@@ -47,6 +54,20 @@ export class ComplianceClient {
       token,
       companyId: body.companyCode,
       body,
+      timeoutMs: this.timeoutMs,
+    });
+  }
+
+  /** May these orders be invoiced now? 409 BATCH_EXPIRED names each order and batch that expired since it was picked. */
+  releaseCheck(token: string, companyId: string, orderIds: string[]) {
+    return callDownstream<{ ready: true }>({
+      service: 'compliance-einvoice-service',
+      baseUrl: this.baseUrl,
+      path: '/compliance/release-check',
+      method: 'POST',
+      token,
+      companyId,
+      body: { orderIds },
       timeoutMs: this.timeoutMs,
     });
   }

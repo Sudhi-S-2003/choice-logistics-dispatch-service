@@ -1,4 +1,5 @@
 import { FuelType, PrismaClient, VehicleDocumentKind, VehicleStatus, YardKind, TripStatus } from '@prisma/client';
+import { nameKey } from '../src/common/utils/name-key.util';
 
 const prisma = new PrismaClient();
 
@@ -44,7 +45,7 @@ async function main() {
   console.log('Starting database seed for logistics-dispatch-service...');
 
   for (const y of yards) {
-    await prisma.yard.upsert({ where: { id: y.id }, update: {}, create: y });
+    await prisma.yard.upsert({ where: { id: y.id }, update: {}, create: { ...y, nameKey: nameKey(y.name) } });
   }
   console.log(`Seeded ${yards.length} yards & staging bays`);
 

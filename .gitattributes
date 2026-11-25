@@ -1,0 +1,2 @@
+# The shared date case file is hashed byte for byte (P9): keep it LF on every checkout
+test/fixtures/dates.golden.json text eol=lf

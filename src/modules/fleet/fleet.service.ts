@@ -1,20 +1,26 @@
 import { BadRequestException, Injectable, NotFoundException, ConflictException, UnprocessableEntityException } from '@nestjs/common';
-import { Prisma, TripStatus, VehicleEventType, VehicleStatus } from '@prisma/client';
+import { Prisma, TripStatus, VehicleEventType, VehicleStatus, Yard, YardKind } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
-import { LIVE_STOP_COUNT, TripCoreService } from '../trips/trip-core.service';
-import { ListVehiclesQueryDto, ListYardsQueryDto, VehicleHistoryQueryDto, CreateYardDto, RenameYardDto, RelocateVehicleDto } from './dto/fleet.dto';
+import { TripCoreService } from '../trips/trip-core.service';
+import { ListVehiclesQueryDto, ListYardsQueryDto, VehicleDatesQueryDto, VehicleHistoryQueryDto, CreateYardDto, UpdateYardDto, YardReasonDto, RelocateVehicleDto } from './dto/fleet.dto';
 import { dateRange, orderByStable, searchAcross } from '../../common/dto/list-query';
 import { Actor } from '../dispatch/dispatch.service';
-import { buildPaginatedResponse, PaginationQueryDto } from '../../common/dto/pagination.dto';
+import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
 import { cursorPage, decodeCursor } from '../../common/dto/cursor';
-import { CursorPaginationQueryDto } from '../../common/dto/cursor-query.dto';
+import { assertShallow, boundedList, COUNT_CAP } from '../../common/dto/bounded-list';
+import { isInstant, pageEnvelope } from '../../common/dto/cursor-query.dto';
+import { inList } from '../../common/utils/bounded';
 import { ACTIVE_TRIP_STATUSES, ERROR_CODES, VEHICLE_STATE_LABEL, VehicleState } from '../../common/constants/business.constants';
 import { toNumber } from '../../common/utils/money.util';
+import { cleanName, nameKey } from '../../common/utils/name-key.util';
 import { countOf } from '../../common/utils/plural.util';
 import { nextPaperDue, readPapersInForce } from './vehicle-papers';
 
+type Tx = Prisma.TransactionClient;
+
 const NO_YARD = 'No yard recorded';
+const YARD_KIND_LABEL: Record<YardKind, string> = { PARKING: 'parking yard', STAGING_BAY: 'staging bay' };
 const BOARD_LIMIT = 500;
 const MAX_YARDS = 500; // Yards and staging bays: a short master, read whole for names
 // The locations list's keyset sort: at, then source and id (the cursor's id is <source>:<id>)
@@ -121,7 +127,7 @@ export class FleetService {
         where: { status: { in: ACTIVE_TRIP_STATUSES } },
         orderBy: { createdAt: 'desc' as const },
         take: 1,
-        include: { takenFromYard: true, _count: LIVE_STOP_COUNT },
+        include: { takenFromYard: true },
       },
       transfers: {
         where: { status: 'IN_TRANSIT' },
@@ -135,6 +141,7 @@ export class FleetService {
     v: Prisma.VehicleGetPayload<{ include: ReturnType<FleetService['vehicleInclude']> }>,
     names: Map<string, string>,
     yards: Map<string, string>,
+    stops: Map<string, number>,
   ) {
     const trip = v.trips[0];
     const transfer = v.transfers[0];
@@ -162,7 +169,7 @@ export class FleetService {
             driverId: trip.driverId,
             driver: names.get(trip.driverId) ?? trip.driverId,
             routeName: trip.routeName,
-            stopCount: trip._count.stops,
+            stopCount: stops.get(trip.id) ?? 0,
             takenFrom: trip.takenFromYard?.name ?? null,
             mismatch: trip.yardMismatch,
           }
@@ -191,23 +198,26 @@ export class FleetService {
       this.prisma.vehicle.findMany({ where: { active: true }, include: this.vehicleInclude(), orderBy: [{ regNumber: 'asc' }, { id: 'asc' }], take: BOARD_LIMIT }),
       this.prisma.yard.findMany({ where: { active: true, kind: 'PARKING' }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: BOARD_LIMIT }),
       this.prisma.vehicle.count({ where }),
-      this.prisma.deliveryTrip.count({ where: { yardMismatch: true } }),
-      this.prisma.vehicleTransfer.count({ where: { yardMismatch: true } }),
+      this.prisma.deliveryTrip.count({ where: { yardMismatch: true }, orderBy: { yardMismatch: 'asc' }, take: COUNT_CAP + 1 }),
+      this.prisma.vehicleTransfer.count({ where: { yardMismatch: true }, orderBy: { yardMismatch: 'asc' }, take: COUNT_CAP + 1 }),
     ]);
     const page = await this.prisma.vehicle.findMany({ where, include: this.vehicleInclude(), skip: query.skip, take: query.limit, orderBy: orderByStable(query.sortBy, query.sortOrder) });
 
     const people = [...all, ...page].flatMap((v) => [...v.trips.map((t) => t.driverId), ...v.transfers.map((t) => t.createdBy)]);
-    const names = await this.staff.namesOf(people);
+    const [names, stops] = await Promise.all([this.staff.namesOf(people), this.core.liveStopCounts([...all, ...page].flatMap((v) => v.trips.map((t) => t.id)))]);
     const yardNames = new Map(yards.map((y) => [y.id, y.name]));
-    const vehicles = all.map((v) => this.vehicleStatus(v, names, yardNames));
+    const vehicles = all.map((v) => this.vehicleStatus(v, names, yardNames, stops));
     const activeIds = new Set(yards.map((y) => y.id));
+    const mismatches = tripMismatches + transferMismatches;
 
     return {
-      ...buildPaginatedResponse(page.map((v) => this.vehicleStatus(v, names, yardNames)), total, query.page, query.limit),
+      ...buildPaginatedResponse(page.map((v) => this.vehicleStatus(v, names, yardNames, stops)), total, query.page, query.limit),
       yards: yards.map((y) => ({ id: y.id, name: y.name, vehicles: vehicles.filter((v) => v.yardId === y.id && !v.away) })),
       onRoad: vehicles.filter((v) => v.away),
       unplaced: vehicles.filter((v) => !v.away && (!v.yardId || !activeIds.has(v.yardId))),
-      mismatches: tripMismatches + transferMismatches,
+      // Every journey ever from another yard, counted no further than the board shows
+      mismatches: Math.min(mismatches, COUNT_CAP),
+      mismatchesCapped: mismatches > COUNT_CAP,
     };
   }
 
@@ -217,12 +227,11 @@ export class FleetService {
     if (!reason) throw new UnprocessableEntityException({ error: ERROR_CODES.REASON_REQUIRED, message: 'Say why the yard is being corrected' });
     const vehicle = await this.prisma.vehicle.findUnique({ where: { id: vehicleId }, include: { currentYard: true } });
     if (!vehicle) throw new NotFoundException({ error: ERROR_CODES.VEHICLE_NOT_FOUND, message: `Vehicle ${vehicleId} does not exist` });
-    const yard = await this.findYard(dto.yardId, true);
-    if (vehicle.currentYardId === yard.id) {
-      throw new ConflictException({ error: ERROR_CODES.SAME_YARD, message: `${vehicle.regNumber} is already recorded at ${yard.name}.` });
-    }
-
-    await this.prisma.$transaction(async (tx) => {
+    const yard = await this.prisma.$transaction(async (tx) => {
+      const yard = await this.core.holdParkingYard(tx, dto.yardId);
+      if (vehicle.currentYardId === yard.id) {
+        throw new ConflictException({ error: ERROR_CODES.SAME_YARD, message: `${vehicle.regNumber} is already recorded at ${yard.name}.` });
+      }
       await tx.vehicle.update({ where: { id: vehicle.id }, data: { currentYardId: yard.id } });
       await this.core.recordVehicleEvent(tx, {
         vehicleId: vehicle.id,
@@ -240,6 +249,7 @@ export class FleetService {
         vehicleId: vehicle.id,
         yardId: yard.id,
       });
+      return yard;
     });
     return { vehicleId: vehicle.id, regNumber: vehicle.regNumber, fromYardId: vehicle.currentYardId, toYardId: yard.id, yardId: yard.id, yardName: yard.name };
   }
@@ -253,16 +263,15 @@ export class FleetService {
       ...(query.tripId ? { tripId: query.tripId } : {}),
       ...(at ? { at } : {}),
     };
-    const [rows, total] = await Promise.all([
-      this.prisma.vehicleHistory.findMany({
-        where,
-        include: { fromYard: true, toYard: true, trip: { select: { tripNumber: true } } },
-        skip: query.skip,
-        take: query.limit,
-        orderBy: [{ at: query.sortOrder }, { id: 'asc' }],
-      }),
-      this.prisma.vehicleHistory.count({ where }),
-    ]);
+    // By cursor or to a fixed depth on (at, id), each filter on its own index; several kinds of event one range each
+    const { rows, pagination, nextCursor } = await boundedList(
+      query,
+      { sortBy: 'at', sortOrder: query.sortOrder, date: true },
+      where,
+      (args) => this.prisma.vehicleHistory.findMany({ ...args, include: { fromYard: true, toYard: true, trip: { select: { tripNumber: true } } } }),
+      (args) => this.prisma.vehicleHistory.count(args),
+      { each: (query.eventType ?? []).map((eventType) => ({ eventType: eventType as VehicleEventType })), keys: (args) => this.prisma.vehicleHistory.findMany({ ...args, select: { id: true, at: true } }) },
+    );
     const items = rows.map((h) => ({
       id: h.id,
       eventType: h.eventType,
@@ -275,35 +284,39 @@ export class FleetService {
       byUserId: h.byUserId,
       at: h.at.toISOString(),
     }));
-    return buildPaginatedResponse(items, total, query.page, query.limit);
+    return { items, pagination, nextCursor };
   }
 
   /**
    * Every journey and correction of a vehicle, newest first: who, taken from where, parked where, and whether the yard
    * differed from the record. One UNION ALL of the three sources ordered by at DESC, source DESC, id DESC, paged by
-   * LIMIT/OFFSET or by keyset on (at, source, id) (AGENT.md §3.3); the cursor's id carries "<source>:<id>". Each branch
-   * reads its own index ([vehicleId, startedAt desc], [vehicleId, dispatchedAt desc], [vehicleId, eventType, at desc]) only
-   * as far as the page reaches. The page's rows are then read by id.
+   * LIMIT/OFFSET to a fixed depth or by keyset on (at, source, id) (AGENT.md §3.3); the cursor's id carries "<source>:<id>".
+   * Each branch reads its own index ([vehicleId, startedAt desc, id desc], [vehicleId, dispatchedAt desc, id desc], [vehicleId,
+   * eventType, at desc, id desc]) only as far as the page reaches, and only the days of from/to (when each began). The page's
+   * rows are then read by id.
    */
-  async vehicleLocations(vehicleId: string, query: CursorPaginationQueryDto) {
+  async vehicleLocations(vehicleId: string, query: VehicleDatesQueryDto) {
     const vehicle = await this.prisma.vehicle.findUnique({ where: { id: vehicleId }, include: this.vehicleInclude() });
     if (!vehicle) throw new NotFoundException({ error: ERROR_CODES.VEHICLE_NOT_FOUND, message: `Vehicle ${vehicleId} does not exist` });
+    if (!query.cursor) assertShallow(query);
     const position = query.cursor ? decodeCursor(query.cursor, LOCATION_SORT, 'desc') : null;
     let after: { at: Date; source: string; id: string } | null = null;
     if (position) {
       const sep = position.id.indexOf(':');
       const at = new Date(String(position.value));
-      if (sep < 1 || Number.isNaN(at.getTime())) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
+      if (sep < 1 || !isInstant(position.value)) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
       after = { at, source: position.id.slice(0, sep), id: position.id.slice(sep + 1) };
     }
+    const range = dateRange(query.from, query.to);
     const reach = (after ? 0 : query.skip) + query.limit + 1;
-    // Timestamps are timestamp(3) holding UTC: the ISO text cast to timestamp compares as stored
     const afterAt = after?.at.toISOString() ?? null;
-    // Each branch: its rows past the position (source is constant within a branch), newest first, up to the reach
+    // Each branch: its rows in the dates past the position (source is constant within a branch), newest first, up to the reach
     const branch = (source: string, table: Prisma.Sql, atCol: Prisma.Sql, where: Prisma.Sql) => Prisma.sql`
       (SELECT ${source}::text AS source, x.id, x.${atCol} AS at FROM ${table} x
         WHERE x."vehicleId" = ${vehicleId} AND ${where}
-        ${after ? Prisma.sql`AND x.${atCol} <= ${afterAt}::timestamp AND (x.${atCol}, ${source}::text, x.id) < (${afterAt}::timestamp, ${after.source}::text, ${after.id}::text)` : Prisma.empty}
+        ${range?.gte ? Prisma.sql`AND x.${atCol} >= ${range.gte.toISOString()}::timestamptz` : Prisma.empty}
+        ${range?.lt ? Prisma.sql`AND x.${atCol} < ${range.lt.toISOString()}::timestamptz` : Prisma.empty}
+        ${after ? Prisma.sql`AND x.${atCol} <= ${afterAt}::timestamptz AND (x.${atCol}, ${source}::text, x.id) < (${afterAt}::timestamptz, ${after.source}::text, ${after.id}::text)` : Prisma.empty}
         ORDER BY x.${atCol} DESC, x.id DESC LIMIT ${reach})`;
     const keys = await this.prisma.$queryRaw<{ source: 'TRIP' | 'TRANSFER' | 'CORRECTION'; id: string; at: Date }[]>`
       SELECT source, id, at FROM (
@@ -323,21 +336,16 @@ export class FleetService {
       (k) => k.at.toISOString(),
     );
     const idsOf = (source: string) => page.items.filter((k) => k.source === source).map((k) => k.rowId);
-    const tripWhere: Prisma.DeliveryTripWhereInput = { vehicleId, startedAt: { not: null } };
-    const correctionWhere: Prisma.VehicleHistoryWhereInput = { vehicleId, eventType: 'RELOCATED' };
+    const tripWhere: Prisma.DeliveryTripWhereInput = { vehicleId, startedAt: { not: null, ...range } };
+    const transferWhere: Prisma.VehicleTransferWhereInput = { vehicleId, ...(range ? { dispatchedAt: range } : {}) };
+    const correctionWhere: Prisma.VehicleHistoryWhereInput = { vehicleId, eventType: 'RELOCATED', ...(range ? { at: range } : {}) };
 
-    const [trips, transfers, corrections, counts, yards] = await Promise.all([
-      this.prisma.deliveryTrip.findMany({ where: { id: { in: idsOf('TRIP') } }, take: query.limit }),
-      this.prisma.vehicleTransfer.findMany({ where: { id: { in: idsOf('TRANSFER') } }, take: query.limit }),
-      this.prisma.vehicleHistory.findMany({ where: { id: { in: idsOf('CORRECTION') } }, take: query.limit }),
-      after
-        ? null
-        : Promise.all([
-            this.prisma.deliveryTrip.count({ where: tripWhere }),
-            this.prisma.vehicleTransfer.count({ where: { vehicleId } }),
-            this.prisma.vehicleHistory.count({ where: correctionWhere }),
-          ]),
+    const [trips, transfers, corrections, yards, stops] = await Promise.all([
+      this.prisma.deliveryTrip.findMany({ where: { id: { in: inList(idsOf('TRIP')) } }, take: query.limit }),
+      this.prisma.vehicleTransfer.findMany({ where: { id: { in: inList(idsOf('TRANSFER')) } }, take: query.limit }),
+      this.prisma.vehicleHistory.findMany({ where: { id: { in: inList(idsOf('CORRECTION')) } }, take: query.limit }),
       this.prisma.yard.findMany({ select: { id: true, name: true }, orderBy: { id: 'asc' }, take: MAX_YARDS }),
+      this.core.liveStopCounts(vehicle.trips.map((t) => t.id)),
     ]);
     const yardNames = new Map(yards.map((y) => [y.id, y.name]));
     const yard = (id: string | null) => (id ? (yardNames.get(id) ?? 'Unknown yard') : null);
@@ -404,87 +412,136 @@ export class FleetService {
     const order = new Map(page.items.map((k, n) => [k.id, n]));
     rows.sort((a, b) => (order.get(`${a.kind}:${a.id}`) ?? 0) - (order.get(`${b.kind}:${b.id}`) ?? 0));
 
-    const vehicleView = this.vehicleStatus(vehicle, names, yardNames);
-    if (after) return { vehicle: vehicleView, items: rows, pagination: page.pagination, nextCursor: page.nextCursor };
-    const total = counts ? counts[0] + counts[1] + counts[2] : 0;
-    return { vehicle: vehicleView, ...buildPaginatedResponse(rows, total, query.page, query.limit), nextCursor: page.nextCursor };
+    const envelope = await pageEnvelope(query, rows, keys.length, page.nextCursor, async (take) => {
+      const counts = await Promise.all([
+        this.prisma.deliveryTrip.count({ where: tripWhere, orderBy: [{ startedAt: 'desc' }, { id: 'desc' }], take }),
+        this.prisma.vehicleTransfer.count({ where: transferWhere, orderBy: [{ dispatchedAt: 'desc' }, { id: 'desc' }], take }),
+        this.prisma.vehicleHistory.count({ where: correctionWhere, orderBy: [{ at: 'desc' }, { id: 'desc' }], take }),
+      ]);
+      return counts.reduce((sum, n) => sum + n, 0);
+    });
+    return { vehicle: this.vehicleStatus(vehicle, names, yardNames, stops), ...envelope };
   }
 
   async listYards(query: ListYardsQueryDto) {
     const or = searchAcross(query.search, ['name']);
-    const where: Prisma.YardWhereInput = { active: true, ...(query.kind ? { kind: query.kind } : {}), ...(or ? { OR: or } : {}) };
+    const where: Prisma.YardWhereInput = {
+      ...(query.active === 'all' ? {} : { active: query.active !== 'false' }),
+      ...(query.kind ? { kind: query.kind } : {}),
+      ...(or ? { OR: or } : {}),
+    };
     const [yards, total] = await Promise.all([
       this.prisma.yard.findMany({
         where,
         include: { _count: { select: { vehicles: true } } },
         skip: query.skip,
         take: query.limit,
-        orderBy: [{ kind: 'asc' }, { name: 'asc' }, { id: 'asc' }],
+        orderBy: [{ kind: 'asc' }, { nameKey: 'asc' }], // Unique, so pages never overlap
       }),
       this.prisma.yard.count({ where }),
     ]);
-    const items = yards.map((y) => ({ id: y.id, name: y.name, kind: y.kind, vehiclesParked: y._count.vehicles }));
+    const items = yards.map((y) => ({ ...this.yardView(y), vehiclesParked: y._count.vehicles }));
     return buildPaginatedResponse(items, total, query.page, query.limit);
   }
 
-  private async assertUniqueName(name: string, exceptId?: string) {
-    const clash = await this.prisma.yard.findFirst({
-      where: { active: true, name: { equals: name, mode: 'insensitive' }, ...(exceptId ? { id: { not: exceptId } } : {}) },
-      select: { id: true },
-    });
-    if (clash) throw new ConflictException({ error: ERROR_CODES.YARD_EXISTS, message: `There is already a yard called ${name}.` });
+  private yardView(y: Yard) {
+    return { id: y.id, name: y.name, kind: y.kind, active: y.active, deactivatedAt: y.deactivatedAt?.toISOString() ?? null, deactivateReason: y.deactivateReason };
   }
 
   async createYard(actor: Actor, dto: CreateYardDto) {
-    const name = dto.name.trim();
-    if (!name) throw new UnprocessableEntityException({ error: ERROR_CODES.REASON_REQUIRED, message: 'Enter a yard name' });
-    await this.assertUniqueName(name);
-    const yard = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.yard.create({ data: { name, kind: dto.kind ?? 'PARKING' } });
-      await this.core.audit(tx, { action: 'YARD_ADDED', detail: `${name} added`, actorId: actor.id, yardId: created.id });
-      return created;
+    const name = this.yardName(dto.name);
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockYards(tx);
+      await this.assertNameFree(tx, name);
+      const yard = await tx.yard.create({ data: { name, nameKey: nameKey(name), kind: dto.kind ?? 'PARKING' } });
+      await this.core.audit(tx, { action: 'YARD_ADDED', detail: `${name} added: ${YARD_KIND_LABEL[yard.kind]}`, actorId: actor.id, yardId: yard.id });
+      return this.yardView(yard);
     });
-    return { id: yard.id, name: yard.name, kind: yard.kind };
   }
 
-  async renameYard(actor: Actor, id: string, dto: RenameYardDto) {
-    const name = dto.name.trim();
-    if (!name) throw new UnprocessableEntityException({ error: ERROR_CODES.REASON_REQUIRED, message: 'Enter a yard name' });
-    const before = await this.findYard(id, false);
-    if (before.name === name) return { id: before.id, name: before.name, kind: before.kind };
-    await this.assertUniqueName(name, id);
-    const yard = await this.prisma.$transaction(async (tx) => {
-      const updated = await tx.yard.update({ where: { id }, data: { name } });
-      await this.core.audit(tx, { action: 'YARD_RENAMED', detail: `${before.name} renamed ${name}`, actorId: actor.id, yardId: id });
-      return updated;
+  /** Its name and its kind. The kind changes only while nothing stands there, as for a removal. */
+  async updateYard(actor: Actor, id: string, dto: UpdateYardDto) {
+    const name = this.yardName(dto.name);
+    return this.prisma.$transaction(async (tx) => {
+      const before = await this.lockYard(tx, id);
+      if (!before.active) throw new ConflictException({ error: ERROR_CODES.YARD_INACTIVE, message: `${before.name} was removed. Reinstate it first.` });
+      const kind = dto.kind ?? before.kind;
+      if (name === before.name && kind === before.kind) return this.yardView(before);
+      if (name !== before.name) await this.assertNameFree(tx, name, id);
+      if (kind !== before.kind) await this.assertUnused(tx, before);
+      const yard = await tx.yard.update({ where: { id }, data: { name, nameKey: nameKey(name), kind } });
+      if (name !== before.name) await this.core.audit(tx, { action: 'YARD_RENAMED', detail: `${before.name} renamed ${name}`, actorId: actor.id, yardId: id });
+      if (kind !== before.kind) {
+        await this.core.audit(tx, { action: 'YARD_KIND_CHANGED', detail: `${name}: ${YARD_KIND_LABEL[before.kind]} → ${YARD_KIND_LABEL[kind]}`, actorId: actor.id, yardId: id });
+      }
+      return this.yardView(yard);
     });
-    return { id: yard.id, name: yard.name, kind: yard.kind };
   }
 
-  /**
-   * Soft delete: yards stay referenced by old journeys, so they are deactivated, never dropped. Only while no vehicle is
-   * recorded there, and one parking yard always stays.
-   */
-  async removeYard(actor: Actor, id: string) {
-    const yard = await this.findYard(id, false);
-    const [parked, staged] = await Promise.all([
-      this.prisma.vehicle.findMany({ where: { currentYardId: id }, select: { regNumber: true }, take: 50 }),
-      this.prisma.deliveryTrip.count({ where: { stagingBayId: id, status: { in: ACTIVE_TRIP_STATUSES } } }),
-    ]);
+  /** A yard is never deleted: old journeys keep it. Only while nothing stands there, and one parking yard always stays. */
+  async deactivateYard(actor: Actor, id: string, dto: YardReasonDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const before = await this.lockYard(tx, id);
+      if (!before.active) throw new ConflictException({ error: ERROR_CODES.YARD_INACTIVE, message: `${before.name} is already removed.` });
+      await this.assertUnused(tx, before);
+      const yard = await tx.yard.update({ where: { id }, data: { active: false, deactivatedAt: new Date(), deactivatedBy: actor.id, deactivateReason: dto.reason } });
+      await this.core.audit(tx, { action: 'YARD_REMOVED', detail: `${yard.name} removed: ${dto.reason}`, actorId: actor.id, yardId: id });
+      return this.yardView(yard);
+    });
+  }
+
+  async reinstateYard(actor: Actor, id: string, dto: YardReasonDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const before = await this.lockYard(tx, id);
+      if (before.active) throw new ConflictException({ error: ERROR_CODES.YARD_ACTIVE, message: `${before.name} is already in use.` });
+      const yard = await tx.yard.update({ where: { id }, data: { active: true, deactivatedAt: null, deactivatedBy: null, deactivateReason: null } });
+      await this.core.audit(tx, { action: 'YARD_REINSTATED', detail: `${yard.name} back in use: ${dto.reason}`, actorId: actor.id, yardId: id });
+      return this.yardView(yard);
+    });
+  }
+
+  private yardName(input: string) {
+    const name = cleanName(input);
+    if (!name) throw new UnprocessableEntityException({ error: ERROR_CODES.REASON_REQUIRED, message: 'Enter a yard name' });
+    return name;
+  }
+
+  /** One write of the yard master at a time: no two take one name, and no two remove the last two parking yards. */
+  private async lockYards(tx: Tx) {
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext('yards'))::text`;
+  }
+
+  /** The yard, its row locked: a vehicle being parked there, or a trip being staged on it, waits or is already counted. */
+  private async lockYard(tx: Tx, id: string) {
+    await this.lockYards(tx);
+    await tx.$queryRaw`SELECT id FROM yards WHERE id = ${id} FOR UPDATE`;
+    const yard = await tx.yard.findUnique({ where: { id } });
+    if (!yard) throw new NotFoundException({ error: ERROR_CODES.YARD_NOT_FOUND, message: `Yard ${id} does not exist` });
+    return yard;
+  }
+
+  private async assertNameFree(tx: Tx, name: string, exceptId?: string) {
+    const taken = await tx.yard.findUnique({ where: { nameKey: nameKey(name) }, select: { id: true, name: true, active: true } });
+    if (!taken || taken.id === exceptId) return;
+    throw new ConflictException({
+      error: ERROR_CODES.NAME_TAKEN,
+      message: taken.active ? `There is already a yard called ${taken.name}.` : `There is already a yard called ${taken.name}, removed. Reinstate it instead.`,
+      details: { id: taken.id, active: taken.active },
+    });
+  }
+
+  private async assertUnused(tx: Tx, yard: Yard) {
+    const parked = await tx.vehicle.findMany({ where: { currentYardId: yard.id }, select: { regNumber: true }, orderBy: { regNumber: 'asc' }, take: 50 });
     if (parked.length > 0) {
       throw new ConflictException({ error: ERROR_CODES.YARD_IN_USE, message: `${yard.name} still has ${parked.map((v) => v.regNumber).join(', ')}; move ${parked.length === 1 ? 'it' : 'them'} first.` });
     }
+    const staged = await tx.deliveryTrip.count({ where: { stagingBayId: yard.id, status: { in: ACTIVE_TRIP_STATUSES } }, orderBy: { stagingBayId: 'asc' }, take: COUNT_CAP });
     if (staged > 0) {
       throw new ConflictException({ error: ERROR_CODES.YARD_IN_USE, message: `${yard.name} still has ${countOf(staged, 'active trip')} staged.` });
     }
-    if (yard.kind === 'PARKING' && (await this.prisma.yard.count({ where: { active: true, kind: 'PARKING' } })) <= 1) {
+    if (yard.kind === 'PARKING' && (await tx.yard.count({ where: { active: true, kind: 'PARKING' } })) <= 1) {
       throw new ConflictException({ error: ERROR_CODES.LAST_YARD, message: 'Keep at least one yard.' });
     }
-    await this.prisma.$transaction(async (tx) => {
-      await tx.yard.update({ where: { id }, data: { active: false } });
-      await this.core.audit(tx, { action: 'YARD_REMOVED', detail: `${yard.name} removed`, actorId: actor.id, yardId: id });
-    });
-    return { id, removed: true };
   }
 
   private vehicleWhere(query: ListVehiclesQueryDto): Prisma.VehicleWhereInput {
@@ -501,11 +558,5 @@ export class FleetService {
     const vehicle = await this.prisma.vehicle.findUnique({ where: { id } });
     if (!vehicle) throw new NotFoundException({ error: ERROR_CODES.VEHICLE_NOT_FOUND, message: `Vehicle ${id} does not exist` });
     return vehicle;
-  }
-
-  private async findYard(id: string, parkingOnly: boolean) {
-    const yard = await this.prisma.yard.findFirst({ where: { id, active: true, ...(parkingOnly ? { kind: 'PARKING' as const } : {}) } });
-    if (!yard) throw new NotFoundException({ error: ERROR_CODES.YARD_NOT_FOUND, message: `Yard ${id} does not exist` });
-    return yard;
   }
 }

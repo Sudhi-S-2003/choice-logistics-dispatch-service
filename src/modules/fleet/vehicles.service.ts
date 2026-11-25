@@ -4,9 +4,11 @@ import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
 import { TripCoreService } from '../trips/trip-core.service';
 import { Actor } from '../dispatch/dispatch.service';
-import { buildPaginatedResponse, PaginationQueryDto } from '../../common/dto/pagination.dto';
+import { boundedList, COUNT_CAP } from '../../common/dto/bounded-list';
+import { dateRange } from '../../common/dto/list-query';
+import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
 import { ERROR_CODES } from '../../common/constants/business.constants';
-import { businessDate, formatDbDate, toDbDate } from '../../common/utils/date.util';
+import { addDays, businessToday, fromDbDate, toDbDate } from '../../common/utils/date.util';
 import { toNumber } from '../../common/utils/money.util';
 import {
   CreateVehicleDto,
@@ -15,13 +17,13 @@ import {
   StartMaintenanceDto,
   UpdateVehicleDocumentDto,
   UpdateVehicleDto,
+  VehicleDatesQueryDto,
   VehicleDocumentDto,
   VehicleFieldsDto,
   VehicleReasonDto,
 } from './dto/fleet.dto';
-import { PAPER_DUE_DAYS, readPapersInForce } from './vehicle-papers';
+import { LATEST_PAPER, PAPER_DUE_DAYS, readPapersInForce } from './vehicle-papers';
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 // A vehicle's papers, read whole for its page: six kinds and their renewals
 const MAX_PAPERS = 200;
 
@@ -60,10 +62,10 @@ export class VehicleService {
 
   async create(actor: Actor, dto: CreateVehicleDto) {
     const fields = this.fields(dto);
-    const yard = await this.parkingYard(dto.yardId);
     await this.assertRegFree(fields.regNumber);
     try {
       const vehicle = await this.prisma.$transaction(async (tx) => {
+        const yard = await this.core.holdParkingYard(tx, dto.yardId);
         const created = await tx.vehicle.create({
           data: { ...fields, currentOdometer: dto.currentOdometer, currentYardId: yard.id, status: VehicleStatus.AVAILABLE, active: true },
         });
@@ -87,8 +89,7 @@ export class VehicleService {
     const before = await this.findVehicle(id);
     const fields = this.fields(dto);
     if (fields.regNumber !== before.regNumber) {
-      const journeys = (await this.prisma.deliveryTrip.count({ where: { vehicleId: id } })) + (await this.prisma.vehicleTransfer.count({ where: { vehicleId: id } }));
-      if (journeys > 0) {
+      if ((await this.journeys(id, 1)) > 0) {
         throw new ConflictException({
           error: ERROR_CODES.REG_NUMBER_LOCKED,
           message: `${before.regNumber} has trips or transfers on record, so its registration cannot change. Retire it and add the vehicle again if it was re-registered.`,
@@ -133,24 +134,26 @@ export class VehicleService {
       include: {
         currentYard: true,
         maintenance: { where: { endedAt: null }, orderBy: [{ startedAt: 'desc' }, { id: 'desc' }], take: 1 },
-        _count: { select: { trips: true, transfers: true } },
       },
     });
     if (!vehicle) throw new NotFoundException({ error: ERROR_CODES.VEHICLE_NOT_FOUND, message: `Vehicle ${id} does not exist` });
+    const journeys = await this.journeys(id, COUNT_CAP + 1);
     const papers = (await readPapersInForce(this.prisma, [id])).get(id) ?? [];
     const open = vehicle.maintenance[0];
     const names = await this.staff.namesOf([open?.startedBy]);
     return {
       ...this.view(vehicle),
       yardName: vehicle.currentYard?.name ?? null,
-      journeys: vehicle._count.trips + vehicle._count.transfers,
+      // Counted no further than the page shows ("1,000+")
+      journeys: Math.min(journeys, COUNT_CAP),
+      journeysCapped: journeys > COUNT_CAP,
       maintenance: open
         ? {
             id: open.id,
             reason: open.reason,
             startedAt: open.startedAt.toISOString(),
             startedBy: names.get(open.startedBy) ?? open.startedBy,
-            expectedBackOn: formatDbDate(open.expectedBackOn),
+            expectedBackOn: fromDbDate(open.expectedBackOn),
             workshop: open.workshop,
           }
         : null,
@@ -193,7 +196,7 @@ export class VehicleService {
     const reason = this.reasonOf(dto.reason, 'Say why the vehicle goes to the workshop');
     const vehicle = await this.findVehicle(id);
     if (!vehicle.active) throw new ConflictException({ error: ERROR_CODES.VEHICLE_RETIRED, message: `${vehicle.regNumber} is retired.` });
-    if (dto.expectedBackOn && dto.expectedBackOn < businessDate()) {
+    if (dto.expectedBackOn && dto.expectedBackOn < businessToday()) {
       throw new UnprocessableEntityException({ error: ERROR_CODES.DATE_INVALID, message: 'The expected return is in the past.' });
     }
     await this.prisma.$transaction(async (tx) => {
@@ -255,14 +258,27 @@ export class VehicleService {
     return this.detail(id);
   }
 
-  /** Every stay in the workshop, newest first. */
-  async maintenanceHistory(id: string, query: PaginationQueryDto) {
-    await this.findVehicle(id);
-    const where = { vehicleId: id };
-    const [rows, total] = await Promise.all([
-      this.prisma.vehicleMaintenance.findMany({ where, orderBy: [{ startedAt: 'desc' }, { id: 'desc' }], skip: query.skip, take: query.limit }),
-      this.prisma.vehicleMaintenance.count({ where }),
+  /** How many trips and transfers the vehicle has on record, at most `take` of each. */
+  private async journeys(id: string, take: number): Promise<number> {
+    const [trips, transfers] = await Promise.all([
+      this.prisma.deliveryTrip.count({ where: { vehicleId: id }, orderBy: { vehicleId: 'asc' }, take }),
+      this.prisma.vehicleTransfer.count({ where: { vehicleId: id }, orderBy: { vehicleId: 'asc' }, take }),
     ]);
+    return trips + transfers;
+  }
+
+  /** Every stay in the workshop, newest first: by cursor or to a fixed depth on (startedAt, id), or those begun in from/to. */
+  async maintenanceHistory(id: string, query: VehicleDatesQueryDto) {
+    await this.findVehicle(id);
+    const startedAt = dateRange(query.from, query.to);
+    const where: Prisma.VehicleMaintenanceWhereInput = { vehicleId: id, ...(startedAt ? { startedAt } : {}) };
+    const { rows, pagination, nextCursor } = await boundedList(
+      query,
+      { sortBy: 'startedAt', sortOrder: 'desc', date: true },
+      where,
+      (args) => this.prisma.vehicleMaintenance.findMany(args),
+      (args) => this.prisma.vehicleMaintenance.count(args),
+    );
     const names = await this.staff.namesOf(rows.flatMap((r) => [r.startedBy, r.endedBy]));
     const items = rows.map((r) => ({
       id: r.id,
@@ -270,7 +286,7 @@ export class VehicleService {
       startedAt: r.startedAt.toISOString(),
       startedBy: names.get(r.startedBy) ?? r.startedBy,
       startOdometer: toNumber(r.startOdometer),
-      expectedBackOn: formatDbDate(r.expectedBackOn),
+      expectedBackOn: fromDbDate(r.expectedBackOn),
       endedAt: r.endedAt?.toISOString() ?? null,
       endedBy: r.endedBy ? (names.get(r.endedBy) ?? r.endedBy) : null,
       endOdometer: r.endOdometer === null ? null : toNumber(r.endOdometer),
@@ -278,7 +294,7 @@ export class VehicleService {
       cost: r.cost === null ? null : toNumber(r.cost),
       note: r.note,
     }));
-    return buildPaginatedResponse(items, total, query.page, query.limit);
+    return { items, pagination, nextCursor };
   }
 
   // ---------------------------------------------------------------- the papers
@@ -291,20 +307,20 @@ export class VehicleService {
       orderBy: [{ kind: 'asc' }, { validUntil: 'desc' }, { id: 'desc' }],
       take: MAX_PAPERS,
     });
-    const today = businessDate();
-    const soon = formatDbDate(new Date(toDbDate(today).getTime() + PAPER_DUE_DAYS * DAY_MS))!;
+    const today = businessToday();
+    const soon = addDays(today, PAPER_DUE_DAYS);
     const seen = new Set<string>();
     const names = await this.staff.namesOf(rows.map((r) => r.createdBy));
     return {
       items: rows.map((r) => {
         const inForce = !seen.has(r.kind);
         seen.add(r.kind);
-        const validUntil = formatDbDate(r.validUntil)!;
+        const validUntil = fromDbDate(r.validUntil)!;
         return {
           id: r.id,
           kind: r.kind,
           number: r.number,
-          validFrom: formatDbDate(r.validFrom),
+          validFrom: fromDbDate(r.validFrom),
           validUntil,
           note: r.note,
           addedBy: names.get(r.createdBy) ?? r.createdBy,
@@ -351,7 +367,7 @@ export class VehicleService {
       });
       await this.core.audit(tx, {
         action: 'VEHICLE_PAPER_CORRECTED',
-        detail: `${vehicle.regNumber}: ${before.kind} ${before.number} (until ${formatDbDate(before.validUntil)}) corrected to ${number} until ${dto.validUntil}`,
+        detail: `${vehicle.regNumber}: ${before.kind} ${before.number} (until ${fromDbDate(before.validUntil)}) corrected to ${number} until ${dto.validUntil}`,
         actorId: actor.id,
         vehicleId: id,
       });
@@ -373,32 +389,26 @@ export class VehicleService {
 
   /**
    * Papers in force (the latest of each kind) of vehicles in service that run out within `withinDays`, run-out ones
-   * first. One DISTINCT ON over the papers, joined to the vehicles in service, paged in SQL.
+   * first. One look at each kind of paper of each vehicle in service, the latest alone: the fleet bounds it, so it may be a
+   * numbered page with a total.
    */
   async expiring(query: ExpiringDocumentsQueryDto) {
-    const today = businessDate();
-    const until = formatDbDate(new Date(toDbDate(today).getTime() + query.withinDays * DAY_MS))!;
-    const inForce = Prisma.sql`
-      SELECT DISTINCT ON (d."vehicleId", d.kind) d.id, d."vehicleId", d.kind, d.number, d."validUntil"
-      FROM vehicle_documents d
-      WHERE d."removedAt" IS NULL
-      ORDER BY d."vehicleId", d.kind, d."validUntil" DESC, d.id DESC`;
+    const today = businessToday();
+    const until = addDays(today, query.withinDays);
+    const inForce = Prisma.sql`vehicles v CROSS JOIN ${LATEST_PAPER(Prisma.sql`v.id`)} WHERE v.active AND p."validUntil" <= ${until}::date`;
     const [rows, counted] = await Promise.all([
       this.prisma.$queryRaw<{ id: string; vehicleId: string; kind: string; number: string; validUntil: Date; regNumber: string; model: string }[]>`
         SELECT p.id, p."vehicleId", p.kind::text AS kind, p.number, p."validUntil", v."regNumber", v.model
-        FROM (${inForce}) p JOIN vehicles v ON v.id = p."vehicleId" AND v.active
-        WHERE p."validUntil" <= ${until}::date
-        ORDER BY p."validUntil" ASC, p.id ASC
-        LIMIT ${query.limit} OFFSET ${query.skip}`,
-      this.prisma.$queryRaw<{ n: bigint }[]>`
-        SELECT count(*) AS n FROM (${inForce}) p JOIN vehicles v ON v.id = p."vehicleId" AND v.active
-        WHERE p."validUntil" <= ${until}::date`,
+          FROM ${inForce}
+         ORDER BY p."validUntil" ASC, p.id ASC
+         LIMIT ${query.limit} OFFSET ${query.skip}`,
+      this.prisma.$queryRaw<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM ${inForce} LIMIT 1`,
     ]);
     const items = rows.map((r) => {
-      const validUntil = formatDbDate(r.validUntil)!;
+      const validUntil = fromDbDate(r.validUntil)!;
       return { id: r.id, vehicleId: r.vehicleId, regNumber: r.regNumber, model: r.model, kind: r.kind, number: r.number, validUntil, expired: validUntil < today };
     });
-    return buildPaginatedResponse(items, Number(counted[0]?.n ?? 0), query.page, query.limit);
+    return buildPaginatedResponse(items, counted[0]?.n ?? 0, query.page, query.limit);
   }
 
   // ---------------------------------------------------------------- helpers
@@ -477,11 +487,5 @@ export class VehicleService {
     const paper = await this.prisma.vehicleDocument.findFirst({ where: { id, vehicleId, removedAt: null } });
     if (!paper) throw new NotFoundException({ error: ERROR_CODES.DOCUMENT_NOT_FOUND, message: 'That paper is not on this vehicle.' });
     return paper;
-  }
-
-  private async parkingYard(id: string) {
-    const yard = await this.prisma.yard.findFirst({ where: { id, active: true, kind: 'PARKING' } });
-    if (!yard) throw new NotFoundException({ error: ERROR_CODES.YARD_NOT_FOUND, message: `Yard ${id} does not exist` });
-    return yard;
   }
 }

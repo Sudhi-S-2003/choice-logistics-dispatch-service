@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import PDFDocument = require('pdfkit');
 import { TripCoreService, TripDetail, StopDetail } from '../trips/trip-core.service';
 import { formatInr, toNumber } from '../../common/utils/money.util';
+import { formatInstant } from '../../common/utils/date.util';
 
 type Doc = InstanceType<typeof PDFDocument>;
 
@@ -57,7 +58,8 @@ export class DocumentsService {
     doc.moveDown(0.3).fontSize(10).font('Helvetica');
     doc.text(`Trip: ${trip.tripNumber}    Status: ${trip.status}    Route: ${trip.routeName}`);
     doc.text(`Vehicle: ${trip.vehicle.regNumber} (${trip.vehicle.model}, ${toNumber(trip.vehicle.payloadCapacity)} kg)    Driver: ${trip.driverId}`);
-    doc.text(`Released: ${trip.releasedAt ? trip.releasedAt.toISOString() : 'not yet released'}    Load checked by: ${trip.loadCheckedBy ?? '—'}`);
+    // On the business zone's clock in the Indian form ("22 Nov 2026, 9:15 pm"), never a UTC time: an evening release kept its day (B4)
+    doc.text(`Released: ${trip.releasedAt ? formatInstant(trip.releasedAt) : 'not yet released'}    Load checked by: ${trip.loadCheckedBy ?? '—'}`);
     doc.moveDown(0.8);
 
     const cols = [MARGIN, MARGIN + 22, MARGIN + 130, MARGIN + 290, MARGIN + 380, MARGIN + 440];

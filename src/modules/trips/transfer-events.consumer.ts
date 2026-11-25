@@ -119,7 +119,12 @@ export class TransferEventsConsumer implements OnApplicationBootstrap, OnModuleD
         where: { id: transfer.id },
         data: { status: 'RECEIVED', parkedAtYardId: parked?.id ?? null, receivedBy: by, receivedAt: event.timestamp ? new Date(event.timestamp) : new Date() },
       });
-      if (parked) await tx.vehicle.update({ where: { id: transfer.vehicleId }, data: { currentYardId: parked.id } });
+      // The event is a fact, so it is never refused. A yard removed meanwhile keeps it in the history, and the vehicle has no
+      // yard on record until the supervisor says where it is
+      if (parked) {
+        const yard = await this.core.holdYard(tx, parked.id, 'PARKING');
+        await tx.vehicle.update({ where: { id: transfer.vehicleId }, data: { currentYardId: yard?.id ?? null } });
+      }
       await this.core.recordVehicleEvent(tx, { vehicleId: transfer.vehicleId, eventType: 'TRANSFER_RECEIVED', toYardId: parked?.id ?? null, byUserId: by, reason: transfer.challanNo });
     });
   }

@@ -1,7 +1,7 @@
 import { Prisma, VehicleDocumentKind } from '@prisma/client';
-import { businessDate, formatDbDate } from '../../common/utils/date.util';
+import { businessToday, fromDbDate } from '../../common/utils/date.util';
 
-type Reader = Pick<Prisma.TransactionClient, 'vehicleDocument'>;
+type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
 
 /** A paper in force: the latest validity of its kind. A renewal is a new paper, so older ones of the kind no longer count. */
 export interface PaperInForce {
@@ -19,7 +19,7 @@ export const PAPER_DUE_DAYS = 30;
 /** The papers in force of each vehicle asked for, from the rows given (any order). Removed rows must already be left out. */
 export function papersInForce(
   rows: { id: string; vehicleId: string; kind: VehicleDocumentKind; number: string; validUntil: Date }[],
-  today: string = businessDate(),
+  today: string = businessToday(),
 ): Map<string, PaperInForce[]> {
   const latest = new Map<string, (typeof rows)[number]>();
   for (const row of rows) {
@@ -29,7 +29,7 @@ export function papersInForce(
   }
   const byVehicle = new Map<string, PaperInForce[]>();
   for (const row of latest.values()) {
-    const validUntil = formatDbDate(row.validUntil)!;
+    const validUntil = fromDbDate(row.validUntil)!;
     const paper: PaperInForce = { id: row.id, kind: row.kind, number: row.number, validUntil, expired: validUntil < today };
     byVehicle.set(row.vehicleId, [...(byVehicle.get(row.vehicleId) ?? []), paper]);
   }
@@ -42,17 +42,20 @@ export function nextPaperDue(papers: PaperInForce[] | undefined): PaperInForce |
   return papers?.[0] ?? null;
 }
 
-/**
- * Reads the papers in force of these vehicles. Bounded: a vehicle has six kinds of paper, and the renewals of a few years;
- * the cap keeps one call to the page's vehicles.
- */
-export async function readPapersInForce(db: Reader, vehicleIds: string[], today: string = businessDate()): Promise<Map<string, PaperInForce[]>> {
+/** The latest paper of each kind, on [vehicleId, kind, validUntil desc, id desc]: renewals of years past are not read. */
+export const LATEST_PAPER = (vehicleId: Prisma.Sql) => Prisma.sql`
+  unnest(enum_range(NULL::"VehicleDocumentKind")) AS k(kind) CROSS JOIN LATERAL (
+    SELECT d.id, d."vehicleId", d.kind, d.number, d."validUntil" FROM vehicle_documents d
+     WHERE d."vehicleId" = ${vehicleId} AND d.kind = k.kind AND d."removedAt" IS NULL
+     ORDER BY d."validUntil" DESC, d.id DESC
+     LIMIT 1) p`;
+
+/** Reads the papers in force of these vehicles: at most one of each kind. */
+export async function readPapersInForce(db: Reader, vehicleIds: string[], today: string = businessToday()): Promise<Map<string, PaperInForce[]>> {
   if (vehicleIds.length === 0) return new Map();
-  const rows = await db.vehicleDocument.findMany({
-    where: { vehicleId: { in: vehicleIds }, removedAt: null },
-    select: { id: true, vehicleId: true, kind: true, number: true, validUntil: true },
-    orderBy: [{ validUntil: 'desc' }, { id: 'desc' }],
-    take: vehicleIds.length * 60,
-  });
+  const rows = await db.$queryRaw<{ id: string; vehicleId: string; kind: VehicleDocumentKind; number: string; validUntil: Date }[]>`
+    SELECT p.id, p."vehicleId", p.kind::text AS kind, p.number, p."validUntil"
+      FROM unnest(${vehicleIds}::text[]) AS v(id) CROSS JOIN ${LATEST_PAPER(Prisma.sql`v.id`)}
+     LIMIT ${vehicleIds.length * Object.keys(VehicleDocumentKind).length}`;
   return papersInForce(rows, today);
 }

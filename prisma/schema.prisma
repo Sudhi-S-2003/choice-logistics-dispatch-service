@@ -89,19 +89,19 @@ enum OverrideAction {
 }
 
 model Vehicle {
-  id              String            @id @default(uuid(7))
-  regNumber       String            @unique
+  id              String               @id @default(uuid(7))
+  regNumber       String               @unique
   model           String
-  payloadCapacity Decimal           @db.Decimal(10, 2) // Kg
-  currentOdometer Decimal           @db.Decimal(10, 2)
-  status          VehicleStatus     @default(AVAILABLE)
+  payloadCapacity Decimal              @db.Decimal(10, 2) // Kg
+  currentOdometer Decimal              @db.Decimal(10, 2)
+  status          VehicleStatus        @default(AVAILABLE)
   currentYardId   String?
-  currentYard     Yard?             @relation("VehicleCurrentYard", fields: [currentYardId], references: [id])
+  currentYard     Yard?                @relation("VehicleCurrentYard", fields: [currentYardId], references: [id])
   // In service. A retired vehicle keeps its trips and history but leaves the board, dispatch and transfers
-  active          Boolean           @default(true)
-  retiredAt       DateTime?
+  active          Boolean              @default(true)
+  retiredAt       DateTime?            @db.Timestamptz(3)
   retiredReason   String?
-  ownership       VehicleOwnership  @default(OWN)
+  ownership       VehicleOwnership     @default(OWN)
   ownerName       String? // The hired vehicle's owner
   fuelType        FuelType?
   trips           DeliveryTrip[]
@@ -109,8 +109,8 @@ model Vehicle {
   transfers       VehicleTransfer[]
   documents       VehicleDocument[]
   maintenance     VehicleMaintenance[]
-  createdAt       DateTime          @default(now())
-  updatedAt       DateTime          @default(now()) @updatedAt
+  createdAt       DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime             @default(now()) @updatedAt @db.Timestamptz(3)
 
   @@index([status, regNumber])
   @@index([currentYardId])
@@ -133,13 +133,13 @@ model VehicleDocument {
   validUntil    DateTime            @db.Date
   note          String?
   createdBy     String
-  removedAt     DateTime?
+  removedAt     DateTime?           @db.Timestamptz(3)
   removedBy     String?
   removedReason String?
-  createdAt     DateTime            @default(now())
-  updatedAt     DateTime            @default(now()) @updatedAt
+  createdAt     DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime            @default(now()) @updatedAt @db.Timestamptz(3)
 
-  @@index([vehicleId, kind, validUntil(sort: Desc)])
+  @@index([vehicleId, kind, validUntil(sort: Desc), id(sort: Desc)]) // The paper in force: the latest of its kind
   @@index([validUntil])
   @@map("vehicle_documents")
 }
@@ -150,38 +150,46 @@ model VehicleMaintenance {
   vehicleId      String
   vehicle        Vehicle   @relation(fields: [vehicleId], references: [id])
   reason         String
-  startedAt      DateTime  @default(now())
+  startedAt      DateTime  @default(now()) @db.Timestamptz(3)
   startedBy      String
   startOdometer  Decimal   @db.Decimal(10, 2)
   expectedBackOn DateTime? @db.Date
-  endedAt        DateTime?
+  endedAt        DateTime? @db.Timestamptz(3)
   endedBy        String?
   endOdometer    Decimal?  @db.Decimal(10, 2)
   workshop       String?
   cost           Decimal?  @db.Decimal(12, 2)
   note           String?
 
-  @@index([vehicleId, startedAt(sort: Desc)])
+  @@index([vehicleId, startedAt(sort: Desc), id(sort: Desc)]) // The vehicle's stays, by keyset
   @@index([endedAt])
   @@map("vehicle_maintenance")
 }
 
 // Parking yards (Chackai Yard, Pettah Depot) and loading staging bays at the gate
 model Yard {
-  id            String           @id @default(uuid(7))
-  name          String
-  kind          YardKind         @default(PARKING)
-  active        Boolean          @default(true)
-  vehicles      Vehicle[]        @relation("VehicleCurrentYard")
-  departedTrips DeliveryTrip[]   @relation("TakenFromYard")
-  arrivedTrips  DeliveryTrip[]   @relation("ParkedAtYard")
-  stagedTrips   DeliveryTrip[]   @relation("StagingBay")
-  historyFrom   VehicleHistory[] @relation("HistoryFromYard")
-  historyTo     VehicleHistory[] @relation("HistoryToYard")
-  recordedTrips DeliveryTrip[]   @relation("RecordedYard")
-  createdAt     DateTime         @default(now())
+  id               String           @id @default(uuid(7))
+  name             String
+  nameKey          String           @unique // nameKey(name): one name per yard, removed ones too. Written with the name, always
+  kind             YardKind         @default(PARKING)
+  // Removed when false: old journeys keep it. Reinstated, the three below are cleared; the audit keeps every change
+  active           Boolean          @default(true)
+  deactivatedAt    DateTime?        @db.Timestamptz(3)
+  deactivatedBy    String?
+  deactivateReason String?
+  vehicles         Vehicle[]        @relation("VehicleCurrentYard")
+  departedTrips    DeliveryTrip[]   @relation("TakenFromYard")
+  arrivedTrips     DeliveryTrip[]   @relation("ParkedAtYard")
+  stagedTrips      DeliveryTrip[]   @relation("StagingBay")
+  historyFrom      VehicleHistory[] @relation("HistoryFromYard")
+  historyTo        VehicleHistory[] @relation("HistoryToYard")
+  recordedTrips    DeliveryTrip[]   @relation("RecordedYard")
+  createdAt        DateTime         @default(now()) @db.Timestamptz(3)
 
-  @@index([kind, active])
+  @@index([active, kind, nameKey]) // The list, in its order
+  @@index([kind, nameKey]) // The same with the removed ones
+  @@index([kind, active, createdAt, id]) // The board
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "yards_name_trgm")
   @@map("yards")
 }
 
@@ -199,9 +207,9 @@ model DeliveryTrip {
   status          TripStatus        @default(LOADING)
   assignedBy      String
   loadCheckedBy   String?
-  loadCheckedAt   DateTime?
+  loadCheckedAt   DateTime?         @db.Timestamptz(3)
   releasedBy      String?
-  releasedAt      DateTime?
+  releasedAt      DateTime?         @db.Timestamptz(3)
   securityId      String?
   // Who receives the driver's cash at trip close; null = the billing counter
   collectorId     String?
@@ -221,19 +229,24 @@ model DeliveryTrip {
   stops           TripStop[]
   overrides       TripOverrideLog[]
   history         VehicleHistory[]
-  startedAt       DateTime?
-  closedAt        DateTime?
-  createdAt       DateTime          @default(now())
-  updatedAt       DateTime          @updatedAt
+  startedAt       DateTime?         @db.Timestamptz(3)
+  closedAt        DateTime?         @db.Timestamptz(3)
+  createdAt       DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime          @updatedAt @db.Timestamptz(3)
 
-  @@index([companyId, status, createdAt(sort: Desc)])
-  @@index([companyId, createdAt(sort: Desc), id(sort: Desc)]) // keyset list
+  // The trip list by keyset on (createdAt, id), each filter on its own index. The open trips (one a vehicle) are the partial
+  // indexes delivery_trips_open_idx and delivery_trips_loading_idx, hand-kept in the init
+  @@index([companyId, status, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([companyId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([companyId, driverId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([companyId, vehicleId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([companyId, driverId, status])
-  @@index([driverId, createdAt(sort: Desc)]) // The driver's own trips, newest first, in either book
+  @@index([driverId, createdAt(sort: Desc), id(sort: Desc)]) // The driver's own trips, newest first, in either book
   @@index([companyId, closedAt(sort: Desc)]) // Dashboard: trips closed in a period
   @@index([driverId, status]) // A driver is busy in either book
   @@index([vehicleId, status])
-  @@index([vehicleId, startedAt(sort: Desc)]) // A vehicle's journeys, newest first (vehicle locations)
+  @@index([vehicleId, startedAt(sort: Desc), id(sort: Desc)]) // A vehicle's journeys, newest first (vehicle locations)
+  @@index([yardMismatch]) // The board's count of journeys from another yard, with vehicle_transfers' own
   @@index([stagingBayId, status])
   @@index([tripNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "delivery_trips_trip_number_trgm")
   @@index([routeName(ops: raw("gin_trgm_ops"))], type: Gin, map: "delivery_trips_route_name_trgm")
@@ -272,9 +285,9 @@ model TripStop {
   movedToTrip       String?
   lines             TripStopLine[]
   pod               ProofOfDelivery?
-  deliveredAt       DateTime?
-  createdAt         DateTime         @default(now())
-  updatedAt         DateTime         @default(now()) @updatedAt
+  deliveredAt       DateTime?        @db.Timestamptz(3)
+  createdAt         DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime         @default(now()) @updatedAt @db.Timestamptz(3)
 
   @@unique([tripId, orderId])
   @@index([orderId, status])
@@ -293,7 +306,7 @@ model TripStopLine {
   qty         Decimal   @db.Decimal(12, 3)
   loaded      Boolean   @default(false)
   loadedBy    String?
-  loadedAt    DateTime?
+  loadedAt    DateTime? @db.Timestamptz(3)
   flagged     Boolean   @default(false)
   flagIssue   String? // SHORT | MISSING | DAMAGED
   flagReason  String?
@@ -319,9 +332,9 @@ model ProofOfDelivery {
   geoLng          Decimal?             @db.Decimal(9, 6)
   notes           String?
   collections     DeliveryCollection[]
-  deliveredAt     DateTime             @default(now())
+  deliveredAt     DateTime             @default(now()) @db.Timestamptz(3)
   // Set once by choice.scan.pod_verified: the signed POD document was checked in document-scan-service
-  podVerifiedAt   DateTime?
+  podVerifiedAt   DateTime?            @db.Timestamptz(3)
   podVerifiedBy   String?
   podDocumentId   String?
   sourceRequestId String? // The phone's id for this delivery: a retry returns this POD's success
@@ -364,28 +377,31 @@ model VehicleHistory {
   odometer   Decimal?         @db.Decimal(10, 2)
   reason     String?
   byUserId   String
-  at         DateTime         @default(now())
+  at         DateTime         @default(now()) @db.Timestamptz(3)
 
-  @@index([vehicleId, eventType, at(sort: Desc)])
+  // A vehicle's history by keyset on (at, id): all of it, one kind of event, or one trip's
+  @@index([vehicleId, at(sort: Desc), id(sort: Desc)])
+  @@index([vehicleId, eventType, at(sort: Desc), id(sort: Desc)])
   @@index([eventType, at(sort: Desc)]) // Dashboard and activity: mismatches in a period
-  @@index([vehicleId, at(sort: Desc)])
   @@index([tripId])
   @@map("vehicle_history")
 }
 
 // Append-only audit of supervisor on-road overrides
 model TripOverrideLog {
-  id       String         @id @default(uuid(7))
-  tripId   String
-  trip     DeliveryTrip   @relation(fields: [tripId], references: [id])
-  orderId  String?
-  action   OverrideAction
-  toTripId String?
-  reason   String
-  byUserId String
-  at       DateTime       @default(now())
+  id        String         @id @default(uuid(7))
+  companyId String // The trip's book: a trip never changes its own
+  tripId    String
+  trip      DeliveryTrip   @relation(fields: [tripId], references: [id])
+  orderId   String?
+  action    OverrideAction
+  toTripId  String?
+  reason    String
+  byUserId  String
+  at        DateTime       @default(now()) @db.Timestamptz(3)
 
   @@index([tripId, at])
+  @@index([companyId, at, id]) // The overrides of a period (v_analytics_trip_overrides)
   @@map("trip_override_logs")
 }
 
@@ -403,7 +419,7 @@ model TripAuditLog {
   vehicleId  String?
   yardId     String?
   transferId String?
-  at         DateTime @default(now())
+  at         DateTime @default(now()) @db.Timestamptz(3)
 
   @@index([companyId, at(sort: Desc)])
   // The activity feed polls every company by time: (at, entry_key) > ($1, $2) ORDER BY at, entry_key
@@ -430,12 +446,12 @@ model VehicleTransfer {
   parkedAtYardId  String?
   createdBy       String
   receivedBy      String?
-  dispatchedAt    DateTime
-  receivedAt      DateTime?
+  dispatchedAt    DateTime  @db.Timestamptz(3)
+  receivedAt      DateTime? @db.Timestamptz(3)
 
   @@index([vehicleId, status])
-  @@index([vehicleId, dispatchedAt(sort: Desc)])
-  @@index([yardMismatch])
+  @@index([vehicleId, dispatchedAt(sort: Desc), id(sort: Desc)]) // A vehicle's journeys, newest first (vehicle locations)
+  @@index([yardMismatch]) // Those in transit: vehicle_transfers_open_idx, hand-kept in the init
   @@map("vehicle_transfers")
 }
 
@@ -443,7 +459,7 @@ model VehicleTransfer {
 model DocumentSequence {
   key       String   @id
   lastValue Int      @default(0)
-  updatedAt DateTime @default(now()) @updatedAt
+  updatedAt DateTime @default(now()) @updatedAt @db.Timestamptz(3)
 
   @@map("document_sequences")
 }
@@ -458,10 +474,10 @@ model OutboxEvent {
   headers       Json?
   traceId       String?
   attempts      Int       @default(0)
-  nextAttemptAt DateTime  @default(now())
-  publishedAt   DateTime?
+  nextAttemptAt DateTime  @default(now()) @db.Timestamptz(3)
+  publishedAt   DateTime? @db.Timestamptz(3)
   lastErrorCode String?
-  createdAt     DateTime  @default(now())
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
 
   @@index([publishedAt, nextAttemptAt])
   @@index([topic, key, seq])
