@@ -103,10 +103,12 @@ export class FleetService {
         transfers: { where: { status: 'IN_TRANSIT' }, orderBy: [{ dispatchedAt: 'desc' }, { id: 'desc' }], take: 1, select: { challanNo: true } },
       },
       orderBy: [{ regNumber: 'asc' }, { id: 'asc' }],
-      take: BOARD_LIMIT,
+      // One more than the list holds: a fleet past it is said to be cut (Q25), never cut silently
+      take: BOARD_LIMIT + 1,
     });
     return {
-      vehicles: vehicles.map((v) => ({
+      truncated: vehicles.length > BOARD_LIMIT,
+      vehicles: vehicles.slice(0, BOARD_LIMIT).map((v) => ({
         id: v.id,
         regNumber: v.regNumber,
         model: v.model,
@@ -193,15 +195,21 @@ export class FleetService {
    */
   async board(query: ListVehiclesQueryDto) {
     const where = this.vehicleWhere(query);
-    const [all, yards, total, tripMismatches, transferMismatches] = await Promise.all([
-      // The yards hold the vehicles in service; a retired one is on the vehicles page only
-      this.prisma.vehicle.findMany({ where: { active: true }, include: this.vehicleInclude(), orderBy: [{ regNumber: 'asc' }, { id: 'asc' }], take: BOARD_LIMIT }),
-      this.prisma.yard.findMany({ where: { active: true, kind: 'PARKING' }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: BOARD_LIMIT }),
+    const [allRead, yardsRead, total, tripMismatches, transferMismatches] = await Promise.all([
+      // The yards hold the vehicles in service; a retired one is on the vehicles page only. One more than the board holds of
+      // each: a fleet past it is said to be cut (truncated, Q25), never cut silently
+      this.prisma.vehicle.findMany({ where: { active: true }, include: this.vehicleInclude(), orderBy: [{ regNumber: 'asc' }, { id: 'asc' }], take: BOARD_LIMIT + 1 }),
+      this.prisma.yard.findMany({ where: { active: true, kind: 'PARKING' }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: BOARD_LIMIT + 1 }),
       this.prisma.vehicle.count({ where }),
-      this.prisma.deliveryTrip.count({ where: { yardMismatch: true }, orderBy: { yardMismatch: 'asc' }, take: COUNT_CAP + 1 }),
-      this.prisma.vehicleTransfer.count({ where: { yardMismatch: true }, orderBy: { yardMismatch: 'asc' }, take: COUNT_CAP + 1 }),
+      // The journeys from another yard, a few among every journey ever: each counted on its partial index (the init's hand-kept
+      // delivery_trips_yard_mismatch_idx and vehicle_transfers_yard_mismatch_idx, WHERE "yardMismatch"), which holds them alone. The
+      // predicate is written as the index's, never bound: a bound true is no proof of it in a generic plan (0.2.0 step 5-15)
+      this.prisma.$queryRaw<{ n: number }[]>(Prisma.sql`SELECT count(*)::int AS n FROM (SELECT 1 FROM delivery_trips WHERE "yardMismatch" LIMIT ${COUNT_CAP + 1}) m`).then(([r]) => r.n),
+      this.prisma.$queryRaw<{ n: number }[]>(Prisma.sql`SELECT count(*)::int AS n FROM (SELECT 1 FROM vehicle_transfers WHERE "yardMismatch" LIMIT ${COUNT_CAP + 1}) m`).then(([r]) => r.n),
     ]);
     const page = await this.prisma.vehicle.findMany({ where, include: this.vehicleInclude(), skip: query.skip, take: query.limit, orderBy: orderByStable(query.sortBy, query.sortOrder) });
+    const all = allRead.slice(0, BOARD_LIMIT);
+    const yards = yardsRead.slice(0, BOARD_LIMIT);
 
     const people = [...all, ...page].flatMap((v) => [...v.trips.map((t) => t.driverId), ...v.transfers.map((t) => t.createdBy)]);
     const [names, stops] = await Promise.all([this.staff.namesOf(people), this.core.liveStopCounts([...all, ...page].flatMap((v) => v.trips.map((t) => t.id)))]);
@@ -218,6 +226,8 @@ export class FleetService {
       // Every journey ever from another yard, counted no further than the board shows
       mismatches: Math.min(mismatches, COUNT_CAP),
       mismatchesCapped: mismatches > COUNT_CAP,
+      // More vehicles in service or parking yards than the board holds (BOARD_LIMIT): some are not on it
+      truncated: allRead.length > BOARD_LIMIT || yardsRead.length > BOARD_LIMIT,
     };
   }
 
@@ -313,10 +323,10 @@ export class FleetService {
     // Each branch: its rows in the dates past the position (source is constant within a branch), newest first, up to the reach
     const branch = (source: string, table: Prisma.Sql, atCol: Prisma.Sql, where: Prisma.Sql) => Prisma.sql`
       (SELECT ${source}::text AS source, x.id, x.${atCol} AS at FROM ${table} x
-        WHERE x."vehicleId" = ${vehicleId} AND ${where}
+        WHERE x."vehicleId" = ${vehicleId}::uuid AND ${where}
         ${range?.gte ? Prisma.sql`AND x.${atCol} >= ${range.gte.toISOString()}::timestamptz` : Prisma.empty}
         ${range?.lt ? Prisma.sql`AND x.${atCol} < ${range.lt.toISOString()}::timestamptz` : Prisma.empty}
-        ${after ? Prisma.sql`AND x.${atCol} <= ${afterAt}::timestamptz AND (x.${atCol}, ${source}::text, x.id) < (${afterAt}::timestamptz, ${after.source}::text, ${after.id}::text)` : Prisma.empty}
+        ${after ? Prisma.sql`AND x.${atCol} <= ${afterAt}::timestamptz AND (x.${atCol}, ${source}::text, x.id) < (${afterAt}::timestamptz, ${after.source}::text, ${after.id}::uuid)` : Prisma.empty}
         ORDER BY x.${atCol} DESC, x.id DESC LIMIT ${reach})`;
     const keys = await this.prisma.$queryRaw<{ source: 'TRIP' | 'TRANSFER' | 'CORRECTION'; id: string; at: Date }[]>`
       SELECT source, id, at FROM (
@@ -514,7 +524,7 @@ export class FleetService {
   /** The yard, its row locked: a vehicle being parked there, or a trip being staged on it, waits or is already counted. */
   private async lockYard(tx: Tx, id: string) {
     await this.lockYards(tx);
-    await tx.$queryRaw`SELECT id FROM yards WHERE id = ${id} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM yards WHERE id = ${id}::uuid FOR UPDATE`;
     const yard = await tx.yard.findUnique({ where: { id } });
     if (!yard) throw new NotFoundException({ error: ERROR_CODES.YARD_NOT_FOUND, message: `Yard ${id} does not exist` });
     return yard;

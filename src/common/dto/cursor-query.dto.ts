@@ -38,7 +38,7 @@ export async function pageEnvelope<V>(query: CursorPaginationQueryDto, items: V[
 }
 
 /**
- * A keyset over several columns, for a raw row comparison: (a, b, id) > ($1, $2, $3) starts an index scan at the position
+ * A keyset over several columns, for a raw row comparison: (a, b, id) > ($1, $2, $3::uuid) starts an index scan at the position
  * however many rows share a value, where an OR would read the ties. The cursor's value is the columns' values as a JSON
  * array; its id is the row's. Pages, depth and totals are boundedList's.
  */

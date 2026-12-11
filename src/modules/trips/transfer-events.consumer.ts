@@ -65,7 +65,7 @@ export class TransferEventsConsumer implements OnApplicationBootstrap, OnModuleD
 
   private async dispatched(event: any) {
     if (!event.transferId || (await this.prisma.vehicleTransfer.findUnique({ where: { id: event.transferId }, select: { id: true } }))) return;
-    const vehicle = await this.prisma.vehicle.findUnique({ where: { id: event.vehicleId ?? '' }, include: { currentYard: true } });
+    const vehicle = event.vehicleId ? await this.prisma.vehicle.findUnique({ where: { id: event.vehicleId }, include: { currentYard: true } }) : null;
     if (!vehicle) {
       this.logger.warn(`Transfer ${event.challanNo}: unknown vehicle ${event.vehicleId}`);
       return;

@@ -25,7 +25,22 @@ export class SecurityController {
     return this.security.loadingTrips(companyId, query);
   }
 
-  // Take the load check before starting it; the first tick also takes a free one
+  // The gate's board (A6): the trips on the bay with their stops and load counts, in one answer
+  @Get('loading-board')
+  @RequirePermissions(PERMISSIONS.GATE_CHECK)
+  async loadingBoard(@CompanyId() companyId: string) {
+    return this.security.loadingBoard(companyId);
+  }
+
+  // The security phone's badge: trips loading now, { count, capped }
+  @Get('loading-trips/count')
+  @RequirePermissions(PERMISSIONS.GATE_CHECK)
+  async loadingCount(@CompanyId() companyId: string) {
+    return this.security.loadingCount(companyId);
+  }
+
+  // Take the load check before starting it; the first tick also takes a free one. Called by auth-staff-service's POST
+  // /staff/duty/claim (DutyOwnerClient, kind LOAD_CHECK), which the security phone uses: kept in 0.2.0 step 5-14 for that caller
   @Post('trips/:id/claim')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(PERMISSIONS.GATE_CHECK)

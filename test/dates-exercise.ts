@@ -15,6 +15,7 @@ import { join, relative } from 'path';
 import { spawnSync } from 'child_process';
 import { HttpException } from '@nestjs/common';
 import { types } from 'pg';
+import { Prisma } from '@prisma/client';
 import * as dates from '../src/common/utils/date.util';
 import { calendarYear } from '../src/common/utils/business-dates';
 import { OrderReaderService } from '../src/infrastructure/readers/order-reader.service';
@@ -274,32 +275,48 @@ async function main() {
     const toOrder = (OrderReaderService.prototype as any).toOrder as (r: any) => { wantedBy: string | null };
     const parseDate = types.getTypeParser(types.builtins.DATE, 'text');
     inEachProcessZone((zone) => {
-      const row = { wanted_by: parseDate('2026-11-22'), grand_total: '100.00', amount_received: '0', line_count: '1' };
+      // Every money column toOrder reads (extra_charges and round_off came with 0.1.0), so only the date is under test
+      const row = { wanted_by: parseDate('2026-11-22'), grand_total: '100.00', extra_charges: '0.00', round_off: '0.00', amount_received: '0', line_count: '1' };
       assert.strictEqual(toOrder(row).wantedBy, '2026-11-22', zone);
       assert.strictEqual(toOrder({ ...row, wanted_by: null }).wantedBy, null, zone);
     });
   });
 
-  await check('B4: the trip manifest prints "Released" on the business zone\'s clock in the Indian form, in every process zone', () => {
-    // The manifest's text calls, recorded from a stand-in for the PDF document (every other call is a no-op)
-    const linesOf = (releasedAt: Date | null) => {
-      const lines: string[] = [];
-      const doc: any = new Proxy({}, {
-        get: (_target, key) => (key === 'y' ? 100 : (...args: unknown[]) => {
-          if (key === 'text') lines.push(String(args[0]));
-          return doc;
-        }),
-      });
-      const trip = { tripNumber: 'TRIP-2026-0012', status: 'OUT_FOR_DELIVERY', routeName: 'East', vehicle: { regNumber: 'KL-07-AB-1234', model: 'Tata Ace', payloadCapacity: '750' }, driverId: 'drv-1', releasedAt, loadCheckedBy: 'Gate 1', stops: [] };
-      (new DocumentsService({} as any) as any).drawManifest(doc, trip);
-      return lines;
+  await check('B4: the trip manifest sends "Released" as the instant itself, whatever the process zone, for document-render-service to print on the business zone\'s clock (0.2.0 D2-48)', async () => {
+    // The data sent to the render service, from a stand-in for it. The printed form ("22 Nov 2026, 12:30 am") is the render
+    // service's, proved by its harness at 23:30 and 00:15 IST
+    const sentFor = async (releasedAt: Date | null) => {
+      let sent: any;
+      const at = new Date('2026-11-21T10:00:00.000Z');
+      const trip = {
+        id: 'trip-1', companyId: 'CTL', tripNumber: 'TRIP-2026-0012', status: releasedAt ? 'OUT_FOR_DELIVERY' : 'LOAD_CHECKED', routeName: 'East', driverId: 'drv-1', collectorId: null, loadCheckedBy: null,
+        vehicle: { regNumber: 'KL-07-AB-1234', model: 'Tata Ace', payloadCapacity: new Prisma.Decimal(750) }, releasedAt, createdAt: at, updatedAt: at,
+        stops: [{ status: 'PENDING', priority: 1, orderNo: 'SO-1', invoiceNo: null, ewayBill: null, einvoice: null, customerName: 'A', customerAddress: null, customerPhone: null, customerGstin: null, customerStateCode: null, lines: [], grandTotal: new Prisma.Decimal(1), extraCharges: new Prisma.Decimal(0), paymentMode: 'CASH', collectable: new Prisma.Decimal(1), updatedAt: at }],
+      };
+      const service = new DocumentsService(
+        { findCompanyTripOrThrow: async () => trip } as any,
+        { sellerOf: async () => ({ name: 'Test Company' }) } as any,
+        { findPeople: async () => new Map([['drv-1', { id: 'drv-1', name: 'Driver One (Driver)' }]]) } as any,
+        { render: async (_t: string, req: any) => ((sent = req), { pdf: Buffer.alloc(0), fileName: 'x.pdf', pages: 1 }) } as any,
+      );
+      await service.manifest({ id: 'drv-1', permissions: [] }, 'trip-1', 'CTL');
+      return sent.data;
     };
-    inEachProcessZone((zone) => {
-      // 19:00 UTC on 21 Nov is 12:30 am on 22 Nov in the business zone: the evening release keeps the business day
-      assert.ok(linesOf(new Date('2026-11-21T19:00:00.000Z')).includes('Released: 22 Nov 2026, 12:30 am    Load checked by: Gate 1'), zone);
-      assert.ok(linesOf(new Date('2026-11-22T10:05:00.000Z')).includes('Released: 22 Nov 2026, 3:35 pm    Load checked by: Gate 1'), zone);
-      assert.ok(linesOf(null).includes('Released: not yet released    Load checked by: Gate 1'), zone);
-    });
+    const start = process.env.TZ;
+    try {
+      for (const zone of ZONES) {
+        process.env.TZ = zone;
+        // 19:00 UTC on 21 Nov is 12:30 am on 22 Nov in the business zone: the instant goes as it is, never a local date
+        assert.strictEqual((await sentFor(new Date('2026-11-21T19:00:00.000Z'))).releasedAt, '2026-11-21T19:00:00.000Z', zone);
+        const loading = await sentFor(null);
+        assert.strictEqual(loading.releasedAt, null, zone);
+        assert.strictEqual(loading.kind, 'LOADING_LIST', zone);
+        assert.strictEqual(loading.createdAt, '2026-11-21T10:00:00.000Z', zone);
+      }
+    } finally {
+      if (start === undefined) delete process.env.TZ;
+      else process.env.TZ = start;
+    }
   });
 
   await check('the pg-reader pattern: a DATE stays YYYY-MM-DD text, a timestamptz is the instant it names, a timestamp is read as UTC; in every process zone', () => {

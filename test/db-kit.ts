@@ -53,10 +53,10 @@ export class Checks {
     }
   }
 
-  /** The summary line, and the exit code. */
-  report() {
+  /** The summary line ("N of M passed", or the words given), and the exit code. */
+  report(words = 'passed') {
     const passed = this.results.filter((r) => r.ok).length;
-    console.log(`\n${passed} of ${this.results.length} passed`);
+    console.log(`\n${passed} of ${this.results.length} ${words}`);
     process.exitCode = passed === this.results.length ? 0 : 1;
   }
 }

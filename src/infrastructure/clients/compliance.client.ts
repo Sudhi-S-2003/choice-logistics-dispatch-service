@@ -10,15 +10,37 @@ export interface GenerateDocumentsRequest {
   customerId: string;
   buyerGstin: string | null;
   buyerStateCode: string | null;
-  distanceKm: number;
+  // Null: the stop has none (0.2.0 D2-52, D6)
+  distanceKm: number | null;
   vehicleNo: string;
-  // The trip's freight, and the invoice's value with it, rounded to the rupee: compliance refuses another total
+  // The trip's freight (taxed at 18%, SAC 9965: 0.2.0 D2-52), and the invoice's value with it and its GST, rounded to the rupee:
+  // compliance refuses another total
   otherCharges: number;
   totalValue: number;
 }
 
+/** An order's e-Way Bill that has expired (EXPIRED, or ACTIVE past validUpto), and until when it can still be extended. */
+export interface ExpiredEwayBill {
+  orderId: string;
+  docNo: string | null;
+  ewayBillId: string;
+  ewbNo: string;
+  status: string;
+  validUpto: string;
+  extendableUntil: string;
+  canExtend: boolean;
+}
+
+/** POST /compliance/release-check (0.2.0 step 5-11b): ewayBillsExpired is optional, so an older compliance still answers. */
+export interface ReleaseCheckAnswer {
+  ready: true;
+  ewayBillsExpired?: ExpiredEwayBill[];
+}
+
 export interface GeneratedDocuments {
-  invoiceNo: string;
+  // Null while Tally numbers the series and has not given the number yet (0.2.0 step 4-1): the stop is invoiced all the same
+  // (invoicedAt), waits at its papers check, and takes the number from the order (step 4-2)
+  invoiceNo: string | null;
   einvoice: { irn: string; ackNo?: string; ackDate?: string; signedQr?: string } | null;
   ewayBill: { ewbNo: string; validUpto?: string; [key: string]: unknown } | null;
   // PENDING_RETRY means the number exists and the retry worker is still obtaining the IRN or e-Way Bill
@@ -26,6 +48,10 @@ export interface GeneratedDocuments {
   ewayBillStatus: string;
   ewayBillId: string | null;
   ewayBillVehicleNo: string | null;
+  // A Bill of Supply (every line 0%, no freight): no IRN
+  billOfSupply?: boolean;
+  // The freight as invoiced, its GST inside the taxes; otherCharges is only what is charged outside the tax (none today)
+  freight: number;
   otherCharges: number;
   roundOff: number;
   invoiceValue: number;
@@ -58,9 +84,12 @@ export class ComplianceClient {
     });
   }
 
-  /** May these orders be invoiced now? 409 BATCH_EXPIRED names each order and batch that expired since it was picked. */
+  /**
+   * May these orders be invoiced now? 409 BATCH_EXPIRED names each order and batch that expired since it was picked. The answer lists
+   * the expired e-Way Bills of the orders invoiced already (0.2.0 step 5-11b): those cannot carry the goods out again.
+   */
   releaseCheck(token: string, companyId: string, orderIds: string[]) {
-    return callDownstream<{ ready: true }>({
+    return callDownstream<ReleaseCheckAnswer>({
       service: 'compliance-einvoice-service',
       baseUrl: this.baseUrl,
       path: '/compliance/release-check',
@@ -74,7 +103,8 @@ export class ComplianceClient {
 
   /** Part B: the goods go out on another vehicle. Same invoice, same e-Way Bill number. */
   updateEwayVehicle(token: string, companyId: string, ewayBillId: string, body: { vehicleNo: string; reasonCode: string; remark?: string }) {
-    return callDownstream<{ vehicleNo?: string; partB?: { vehicleNo: string; updatedAt: string | null } }>({
+    // tallyAlter (0.2.0 piece 13a): REQUESTED when the sale's voucher, waiting or in Tally, must follow the new vehicle; null when not
+    return callDownstream<{ vehicleNo?: string; partB?: { vehicleNo: string; updatedAt: string | null }; tallyAlter?: string | null }>({
       service: 'compliance-einvoice-service',
       baseUrl: this.baseUrl,
       path: `/compliance/eway-bills/${encodeURIComponent(ewayBillId)}/vehicle`,

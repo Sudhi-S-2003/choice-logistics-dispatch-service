@@ -1,12 +1,26 @@
-import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
+import { HttpException, Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EachMessagePayload } from 'kafkajs';
 import { TripStatus } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { KafkaConsumerService, RetryingConsumer } from '../../infrastructure/messaging/kafka-consumer.service';
-import { KAFKA_EVENTS, KAFKA_TOPICS, NOT_LOADABLE_ORDER_STATUSES, PRE_RELEASE_STATUSES } from '../../common/constants/business.constants';
+import { ERROR_CODES, KAFKA_EVENTS, KAFKA_TOPICS, NOT_LOADABLE_ORDER_STATUSES, PRE_RELEASE_STATUSES } from '../../common/constants/business.constants';
 import { TripCoreService } from './trip-core.service';
 import { StopAssemblerService } from './stop-assembler.service';
+import { invoiceText } from '../../common/utils/invoice-number.util';
+
+/**
+ * A trip being released (409 TRIP_RELEASING), or a trip or stop that changed under this event (409 TRIP_INVALID_STATE: released
+ * between the read and the write, or a second delivery that lost), is no refusal: the event is tried again until it settles, then
+ * applies to what the trip is by then (0.2.0 F10; step 5-11b). Parking would take any 4xx as a refusal and park it at once, so a
+ * revoke during a release never reached its stop; as 503 it is waited out with the outage backoff instead (parked-events.ts).
+ */
+export function settlingAsOutage(err: unknown): unknown {
+  if (!(err instanceof HttpException) || err.getStatus() !== 409) return err;
+  const body = err.getResponse() as { error?: string; message?: string };
+  if (body?.error !== ERROR_CODES.TRIP_RELEASING && body?.error !== ERROR_CODES.TRIP_INVALID_STATE) return err;
+  return new ServiceUnavailableException({ error: body.error, message: `${body.message ?? body.error} (tried again)` });
+}
 
 /** The hold's reasons as a stop note. They carry "below cost" or "below minimum margin", never a figure. */
 function holdNote(reasons: unknown, fallback: string): string {
@@ -120,20 +134,42 @@ export class OrderEventsConsumer implements OnApplicationBootstrap, OnModuleDest
     } catch (err: any) {
       // Rethrow so kafkajs retries the message instead of committing its offset
       this.logger.error(`Failed to process ${eventType}: ${err.message}`, err.stack);
-      throw err;
+      throw settlingAsOutage(err);
     }
   }
 
   private async dropFromTrip(orderId: string, note: string, actorId?: string, auditAction?: string, auditNote?: string | null) {
     const stop = await this.core.findLiveStop(orderId);
-    if (!stop || !PRE_RELEASE_STATUSES.includes(stop.trip.status)) return;
+    if (!stop) return;
     const by = actorId ?? 'system';
+    // A revoke billing made just before the trip was claimed for release, arriving after it (0.2.0 F10): the order went out
+    // invoiced, so it comes back to the depot with its invoice, as the supervisor's remove does; it never rides on revoked (invoiced:
+    // the stop's invoicedAt, 0.2.0 piece 13, never its number)
+    if (auditAction === 'REVOKED_FROM_TRIP' && stop.trip.status === TripStatus.STAGED && stop.status === 'PENDING' && stop.invoicedAt) {
+      await this.prisma.$transaction(async (tx) => {
+        await this.core.moveStopFrom(tx, stop, { status: 'RETURNED_TO_DEPOT', statusNote: `${note} (revoked as it was released)` });
+        await this.core.audit(tx, {
+          action: 'STOP_REMOVED',
+          detail: `Revoked by billing as ${stop.trip.tripNumber} was released; back at the depot, still invoiced as ${invoiceText(stop.invoiceNo)}${auditNote ? `: ${auditNote}` : ''}`,
+          actorId: by,
+          companyId: stop.trip.companyId,
+          tripId: stop.tripId,
+          orderId,
+        });
+        await this.core.publish(tx, KAFKA_EVENTS.STOP_REMOVED, stop.tripId, { tripId: stop.tripId, tripNumber: stop.trip.tripNumber, orderId, reason: note, by });
+      });
+      return;
+    }
+    if (!PRE_RELEASE_STATUSES.includes(stop.trip.status)) return;
     await this.prisma.$transaction(async (tx) => {
-      await tx.tripStop.update({ where: { id: stop.id }, data: { status: 'REMOVED', statusNote: note } });
+      // A release minting meanwhile: refused here, so the event is tried again once it is released (above) or back (0.2.0 F10)
+      await this.core.holdNotReleasing(tx, stop.trip);
+      // From the status it was read in (0.2.0 step 5-11b): a second delivery of the event, or a release that won, is not written over
+      await this.core.moveStopFrom(tx, stop, { status: 'REMOVED', statusNote: note });
       if (auditAction) {
         await this.core.audit(tx, {
           action: auditAction,
-          detail: `Revoked from ${stop.trip.tripNumber} on ${stop.trip.vehicle.regNumber}${auditNote ? `: ${auditNote}` : ''}; ${stop.invoiceNo ? `back at the depot, still invoiced as ${stop.invoiceNo}` : 'back in dispatch staging'}`,
+          detail: `Revoked from ${stop.trip.tripNumber} on ${stop.trip.vehicle.regNumber}${auditNote ? `: ${auditNote}` : ''}; ${stop.invoicedAt ? `back at the depot, still invoiced as ${invoiceText(stop.invoiceNo)}` : 'back in dispatch staging'}`,
           actorId: by,
           companyId: stop.trip.companyId,
           tripId: stop.tripId,
@@ -150,6 +186,7 @@ export class OrderEventsConsumer implements OnApplicationBootstrap, OnModuleDest
     if (!stop || !PRE_RELEASE_STATUSES.includes(stop.trip.status) || stop.status === 'DELIVERED') return;
 
     await this.prisma.$transaction(async (tx) => {
+      await this.core.holdNotReleasing(tx, stop.trip);
       await tx.tripStop.update({ where: { id: stop.id }, data: { status: 'RECHECK', statusNote: reason ?? 'Godown recheck' } });
       await tx.tripStopLine.updateMany({ where: { stopId: stop.id }, data: { loaded: false, loadedBy: null, loadedAt: null } });
       if (stop.trip.status === TripStatus.LOAD_CHECKED) {
@@ -194,6 +231,7 @@ export class OrderEventsConsumer implements OnApplicationBootstrap, OnModuleDest
 
     const [lines, fresh] = await Promise.all([this.assembler.freshChecklist(event.orderId), this.assembler.freshTotals([stop])]);
     await this.prisma.$transaction(async (tx) => {
+      await this.core.holdNotReleasing(tx, stop.trip);
       await tx.tripStopLine.deleteMany({ where: { stopId: stop.id } });
       await tx.tripStop.update({ where: { id: stop.id }, data: { ...fresh.get(event.orderId), lines: { create: lines } } });
       if (stop.trip.status === TripStatus.LOAD_CHECKED) {

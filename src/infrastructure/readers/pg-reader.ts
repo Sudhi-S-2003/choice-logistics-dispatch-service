@@ -1,6 +1,7 @@
 import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Pool, types } from 'pg';
 import { ERROR_CODES } from '../../common/constants/business.constants';
+import { noRowForNonUuid } from '../../common/utils/uuidv7.util';
 
 /*
  * The pg-reader pattern (P9, choice-doc plans/DATES-AND-TIME.md section 12), the same in every service:
@@ -29,7 +30,7 @@ export function createReadPool(logger: Logger, connectionString: string | undefi
     application_name: appName,
   });
   pool.on('error', (err) => logger.error(`Read pool error: ${err.message}`));
-  return pool;
+  return noRowForNonUuid(pool, logger);
 }
 
 const logger = new Logger('ContractViewReader');

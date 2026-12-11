@@ -10,14 +10,18 @@ import { PrismaClient } from '@prisma/client';
 import { PERMISSIONS } from '../src/common/constants/permissions.constant';
 import { DispatchService } from '../src/modules/dispatch/dispatch.service';
 import { FleetService } from '../src/modules/fleet/fleet.service';
+import { VehicleService } from '../src/modules/fleet/vehicles.service';
 import { TransferEventsConsumer } from '../src/modules/trips/transfer-events.consumer';
 import { TripCoreService } from '../src/modules/trips/trip-core.service';
 import { Checks, codeOf, throwawayUrl } from './db-kit';
+import { seedId } from '../prisma/seed-ids';
+/** A test row's id by its readable name (D2-22b: ids are uuid columns): the same name gives the same id. */
+const tid = (name: string): string => seedId(`test:${name}`);
 
 const url = throwawayUrl('YARDS_TEST_DATABASE_URL');
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const answer = (run: Promise<unknown>) => run.then(() => 'OK', codeOf);
-const ARUN = { id: 'usr-arun' } as any;
+const ARUN = { id: tid('usr-arun') } as any;
 const WHY = { reason: 'Lease ended' };
 
 async function main() {
@@ -59,20 +63,20 @@ async function main() {
   await checks.run('a trip staged on a bay being removed is refused', async () => {
     const dispatch = Object.assign(Object.create(DispatchService.prototype), {
       prisma: p, core, assembler: { assemble: async () => [] },
-      staff: { findPeople: async () => new Map([['usr-d', { id: 'usr-d', name: 'Suresh', isActive: true, permissions: [PERMISSIONS.DRIVER_RUN_VIEW] }]]) },
+      staff: { findPeople: async () => new Map([[tid('usr-d'), { id: tid('usr-d'), name: 'Suresh', isActive: true, permissions: [PERMISSIONS.DRIVE] }]]) },
     }) as DispatchService;
-    const trip = { vehicleId: v.id, driverId: 'usr-d', routeName: 'Pettah', stagingBayId: bay.id, stops: [] } as any;
+    const trip = { vehicleId: v.id, driverId: tid('usr-d'), routeName: 'Pettah', stagingBayId: bay.id, stops: [] } as any;
     assert.deepStrictEqual(await together(() => slow.deactivateYard(ARUN, bay.id, WHY), () => dispatch.createTrip(ARUN, 'CTL', trip)), ['OK', 'YARD_NOT_FOUND']);
     assert.strictEqual(await p.deliveryTrip.count(), 0);
   });
 
   await checks.run('a transfer received at a yard being removed is kept, and its vehicle has no yard on record', async () => {
-    await p.vehicleTransfer.create({ data: { id: 'x1', companyId: 'CTL', challanNo: 'DC-1', vehicleId: v.id, status: 'IN_TRANSIT', createdBy: 'usr', dispatchedAt: new Date() } });
+    await p.vehicleTransfer.create({ data: { id: tid('x1'), companyId: 'CTL', challanNo: 'DC-1', vehicleId: v.id, status: 'IN_TRANSIT', createdBy: 'usr', dispatchedAt: new Date() } });
     const consumer = new TransferEventsConsumer({} as any, {} as any, p, core) as any;
     const c = await fleet.createYard(ARUN, { name: 'Gamma' });
-    assert.deepStrictEqual(await together(() => slow.deactivateYard(ARUN, c.id, WHY), () => consumer.received({ transferId: 'x1', parkedAtYardId: c.id })), ['OK', 'OK']);
+    assert.deepStrictEqual(await together(() => slow.deactivateYard(ARUN, c.id, WHY), () => consumer.received({ transferId: tid('x1'), parkedAtYardId: c.id })), ['OK', 'OK']);
     assert.strictEqual(await at(), null);
-    const row = await p.vehicleTransfer.findUnique({ where: { id: 'x1' } });
+    const row = await p.vehicleTransfer.findUnique({ where: { id: tid('x1') } });
     assert.deepStrictEqual([row.status, row.parkedAtYardId], ['RECEIVED', c.id]);
   });
 
@@ -86,6 +90,28 @@ async function main() {
     await fleet.deactivateYard(ARUN, delta.id, WHY);
     const remove = (id: string) => answer(fleet.deactivateYard(ARUN, id, WHY));
     assert.deepStrictEqual((await Promise.all([remove(a.id), remove(b.id)])).sort(), ['LAST_YARD', 'OK']);
+  });
+
+  await checks.run('a workshop stay corrected, then cancelled while an end comes at once: the cancel wins, the vehicle is free at its old reading', async () => {
+    const names = { namesOf: async () => new Map() } as any;
+    const vehicles = new VehicleService(p, core, names);
+    const slowVehicles = new VehicleService(p, slowCore, names);
+    const w = await p.vehicle.create({ data: { regNumber: 'KL-01-AB-5678', model: 'Ace', payloadCapacity: 750, currentOdometer: 40, currentYardId: a.id } });
+    const inWorkshop = await vehicles.startMaintenance(ARUN, w.id, { reason: 'Brakes' });
+    const stayId = inWorkshop.maintenance!.id;
+    const corrected = await vehicles.correctMaintenance(ARUN, w.id, stayId, { reason: 'Brakes and clutch', workshop: 'City Motors' });
+    assert.deepStrictEqual([corrected.maintenance!.reason, corrected.maintenance!.workshop], ['Brakes and clutch', 'City Motors']);
+    assert.deepStrictEqual(
+      await together(() => slowVehicles.cancelMaintenance(ARUN, w.id, stayId, { reason: 'Sent by mistake' }), () => vehicles.endMaintenance(ARUN, w.id, { odometer: 55 })),
+      ['OK', 'NOT_IN_MAINTENANCE'],
+    );
+    const after = await p.vehicle.findUnique({ where: { id: w.id } });
+    assert.deepStrictEqual([after.status, Number(after.currentOdometer)], ['AVAILABLE', 40]);
+    const stay = await p.vehicleMaintenance.findUnique({ where: { id: stayId } });
+    assert.ok(stay.cancelledAt && stay.endedAt, 'closed as cancelled');
+    assert.deepStrictEqual([stay.cancelReason, stay.endOdometer, stay.cost], ['Sent by mistake', null, null]);
+    assert.strictEqual(await p.vehicleHistory.count({ where: { vehicleId: w.id, eventType: 'MAINTENANCE_CANCELLED' } }), 1);
+    assert.strictEqual(await answer(vehicles.correctMaintenance(ARUN, w.id, stayId, { reason: 'Brakes' })), 'NOT_IN_MAINTENANCE');
   });
 
   await p.$disconnect();

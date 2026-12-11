@@ -11,6 +11,7 @@ import { ERROR_CODES } from '../../common/constants/business.constants';
 import { addDays, businessToday, fromDbDate, toDbDate } from '../../common/utils/date.util';
 import { toNumber } from '../../common/utils/money.util';
 import {
+  CorrectMaintenanceDto,
   CreateVehicleDto,
   EndMaintenanceDto,
   ExpiringDocumentsQueryDto,
@@ -240,7 +241,7 @@ export class VehicleService {
     }
     const workshop = dto.workshop?.trim() || open.workshop;
     await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM vehicles WHERE id = ${id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM vehicles WHERE id = ${id}::uuid FOR UPDATE`;
       const ended = await tx.vehicleMaintenance.updateMany({
         where: { id: open.id, endedAt: null },
         data: { endedAt: new Date(), endedBy: actor.id, endOdometer: dto.odometer, cost: dto.cost ?? null, workshop, note: dto.note?.trim() || null },
@@ -254,6 +255,74 @@ export class VehicleService {
         actorId: actor.id,
         vehicleId: id,
       });
+    });
+    return this.detail(id);
+  }
+
+  /** The vehicle's open stay with this id, or 404 / 409 (ended, cancelled, or another vehicle's). */
+  private async openStay(vehicleId: string, stayId: string, regNumber: string) {
+    const stay = await this.prisma.vehicleMaintenance.findFirst({ where: { id: stayId, vehicleId } });
+    if (!stay) throw new NotFoundException({ error: ERROR_CODES.MAINTENANCE_NOT_FOUND, message: 'This workshop stay is not on the vehicle\'s record.' });
+    if (stay.endedAt) {
+      throw new ConflictException({ error: ERROR_CODES.NOT_IN_MAINTENANCE, message: `This stay of ${regNumber} is already ${stay.cancelledAt ? 'cancelled' : 'over'}: only an open stay can be changed.` });
+    }
+    return stay;
+  }
+
+  /**
+   * Corrects an open stay: the work, the workshop and the expected return (today or later). When it went in and the reading
+   * stay as recorded. An audit line names what changed; nothing changed writes nothing.
+   */
+  async correctMaintenance(actor: Actor, id: string, stayId: string, dto: CorrectMaintenanceDto) {
+    const reason = this.reasonOf(dto.reason, 'Say what the work is');
+    const vehicle = await this.findVehicle(id);
+    const stay = await this.openStay(id, stayId, vehicle.regNumber);
+    const expectedBackOn = dto.expectedBackOn || null;
+    const workshop = dto.workshop?.trim() || null;
+    const before = fromDbDate(stay.expectedBackOn);
+    if (expectedBackOn && expectedBackOn !== before && expectedBackOn < businessToday()) {
+      throw new UnprocessableEntityException({ error: ERROR_CODES.DATE_INVALID, message: 'The expected return is in the past.' });
+    }
+    const changes = [
+      reason !== stay.reason ? `work "${stay.reason}" to "${reason}"` : null,
+      workshop !== stay.workshop ? `workshop ${stay.workshop ?? 'none'} to ${workshop ?? 'none'}` : null,
+      expectedBackOn !== before ? `expected back ${before ?? 'not set'} to ${expectedBackOn ?? 'not set'}` : null,
+    ].filter((c): c is string => !!c);
+    if (!changes.length) return this.detail(id);
+    await this.prisma.$transaction(async (tx) => {
+      // Only while still open: an end or a cancel at the same moment wins, and this is refused
+      const done = await tx.vehicleMaintenance.updateMany({
+        where: { id: stayId, vehicleId: id, endedAt: null },
+        data: { reason, workshop, expectedBackOn: expectedBackOn ? toDbDate(expectedBackOn) : null },
+      });
+      if (done.count !== 1) throw new ConflictException({ error: ERROR_CODES.NOT_IN_MAINTENANCE, message: `${vehicle.regNumber} is no longer in the workshop on this stay.` });
+      await this.core.audit(tx, { action: 'VEHICLE_MAINTENANCE_CORRECTED', detail: `${vehicle.regNumber} workshop stay corrected: ${changes.join('; ')}`, actorId: actor.id, vehicleId: id });
+    });
+    return this.detail(id);
+  }
+
+  /**
+   * Cancels an open stay entered by mistake, with a reason: the stay is closed as cancelled (no end reading, no cost) and
+   * the vehicle is free again at the reading it went in with. Behind the vehicle's row lock, so a cancel and an end at the
+   * same moment do one thing.
+   */
+  async cancelMaintenance(actor: Actor, id: string, stayId: string, dto: VehicleReasonDto) {
+    const reason = this.reasonOf(dto.reason, 'Say why the stay is cancelled');
+    const vehicle = await this.findVehicle(id);
+    await this.openStay(id, stayId, vehicle.regNumber);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM vehicles WHERE id = ${id}::uuid FOR UPDATE`;
+      const now = new Date();
+      const cancelled = await tx.vehicleMaintenance.updateMany({
+        where: { id: stayId, vehicleId: id, endedAt: null },
+        data: { endedAt: now, endedBy: actor.id, cancelledAt: now, cancelReason: reason },
+      });
+      if (cancelled.count !== 1) throw new ConflictException({ error: ERROR_CODES.NOT_IN_MAINTENANCE, message: `${vehicle.regNumber} is no longer in the workshop on this stay.` });
+      const current = await tx.vehicle.findUniqueOrThrow({ where: { id } });
+      // The open stay was what kept it in the workshop; a vehicle no longer MAINTENANCE keeps its status
+      if (current.status === VehicleStatus.MAINTENANCE) await tx.vehicle.update({ where: { id }, data: { status: VehicleStatus.AVAILABLE } });
+      await this.core.recordVehicleEvent(tx, { vehicleId: id, eventType: 'MAINTENANCE_CANCELLED', reason, odometer: current.currentOdometer, byUserId: actor.id });
+      await this.core.audit(tx, { action: 'VEHICLE_MAINTENANCE_CANCELLED', detail: `${vehicle.regNumber} workshop stay cancelled, the vehicle is free again: ${reason}`, actorId: actor.id, vehicleId: id });
     });
     return this.detail(id);
   }
@@ -293,6 +362,8 @@ export class VehicleService {
       workshop: r.workshop,
       cost: r.cost === null ? null : toNumber(r.cost),
       note: r.note,
+      cancelledAt: r.cancelledAt?.toISOString() ?? null,
+      cancelReason: r.cancelReason,
     }));
     return { items, pagination, nextCursor };
   }

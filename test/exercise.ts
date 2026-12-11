@@ -12,6 +12,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { ConflictException, ConsoleLogger, ExecutionContext, ForbiddenException, HttpException, Logger, RequestMethod, ServiceUnavailableException, ValidationPipe } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { addDays, businessToday } from '../src/common/utils/date.util';
 import { PERMISSIONS } from '../src/common/constants/permissions.constant';
 import { RequestUser } from '../src/common/decorators/current-user.decorator';
 import { canOverride, DispatchController } from '../src/modules/dispatch/dispatch.controller';
@@ -24,9 +25,13 @@ import { boundedList } from '../src/common/dto/bounded-list';
 import { encodeCursor } from '../src/common/dto/cursor';
 import { SecurityService } from '../src/modules/security/security.service';
 import { DriverService } from '../src/modules/driver/driver.service';
-import { Paper, StopPapersService } from '../src/modules/trips/stop-papers.service';
+import { MediaStorageService } from '../src/infrastructure/storage/media-storage.service';
+import { StorageObjectMissing } from '../src/infrastructure/storage/storage.provider';
+import { invoicedByEarlierAttempt, Paper, StopPapersService } from '../src/modules/trips/stop-papers.service';
 import { StopAssemblerService } from '../src/modules/trips/stop-assembler.service';
-import { InvoiceMintingService } from '../src/modules/trips/invoice-minting.service';
+import { expiredEwayRefusal, InvoiceMintingService } from '../src/modules/trips/invoice-minting.service';
+import { settlingAsOutage } from '../src/modules/trips/order-events.consumer';
+import { isRefusal, isTransient } from '../src/infrastructure/messaging/parked-events';
 import { ListTripsQueryDto, OverrideOptionsQueryDto } from '../src/modules/dispatch/dto/dispatch.dto';
 import { TripCoreService } from '../src/modules/trips/trip-core.service';
 import { OrderReaderService } from '../src/infrastructure/readers/order-reader.service';
@@ -245,7 +250,7 @@ async function main() {
     const source = readFileSync(join(process.cwd(), 'src', 'modules', 'fleet', 'fleet.service.ts'), 'utf8');
     assert.match(source, /UNION ALL/);
     assert.match(source, /ORDER BY at DESC, source DESC, id DESC/);
-    assert.match(source, /\(x\.\$\{atCol\}, \$\{source\}::text, x\.id\) < \(\$\{afterAt\}::timestamptz, \$\{after\.source\}::text, \$\{after\.id\}::text\)/);
+    assert.match(source, /\(x\.\$\{atCol\}, \$\{source\}::text, x\.id\) < \(\$\{afterAt\}::timestamptz, \$\{after\.source\}::text, \$\{after\.id\}::uuid\)/);
     assert.match(source, /take: MAX_YARDS/);
     assert.doesNotMatch(source, /rows\.slice\(query\.skip, reach\)/);
   });
@@ -297,7 +302,7 @@ async function main() {
     const driver = Object.assign(Object.create(DriverService.prototype), { prisma: empty, core }) as DriverService;
     const fleet = new FleetService(empty, core, staff);
     const vehicles = new VehicleService(empty, core, staff);
-    const security = new SecurityService(empty, core, {} as any);
+    const security = new SecurityService(empty, core, {} as any, staff);
     const staging = { sortBy: 'createdAt', sortOrder: 'asc' };
     const lists: [string, 'asc' | 'desc', (q: any) => Promise<unknown>][] = [
       ['createdAt', 'desc', (q) => dispatch.listTrips('CTL', { ...q, sortBy: 'createdAt', sortOrder: 'desc' })],
@@ -322,8 +327,8 @@ async function main() {
 
   await check('the assign dialog and the load check read bounded: capped lists and two counts', () => {
     const dispatch = readFileSync(join(process.cwd(), 'src', 'modules', 'dispatch', 'dispatch.service.ts'), 'utf8');
-    assert.match(dispatch, /openTripsSql\(FLEET_LIMIT\)/);
-    assert.match(dispatch, /transfersInTransitSql\(FLEET_LIMIT\)/);
+    assert.match(dispatch, /openTripsSql\(FLEET_LIMIT \+ 1\)/);
+    assert.match(dispatch, /transfersInTransitSql\(FLEET_LIMIT \+ 1\)/);
     // The predicates of the partial indexes are written out: they must be the open statuses, and the bay's
     const open = readFileSync(join(process.cwd(), 'src', 'modules', 'trips', 'open-trips.ts'), 'utf8');
     const init = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261105000000_init', 'migration.sql'), 'utf8');
@@ -381,6 +386,7 @@ async function main() {
       requireReason: (r: string) => r.trim(),
       findLiveStop: async () => stop,
       assertStopInCompany: () => undefined,
+      moveStopFrom: async () => undefined,
       audit: async () => undefined,
       publish: async () => undefined,
     };
@@ -521,8 +527,8 @@ async function main() {
     fleet.prisma = {
       vehicle: { findMany: async (args: any) => { fleetAsked.push(args); return [vehicle]; }, count: async () => 1 },
       yard: { findMany: async () => [{ id: 'y1', name: 'Chackai Yard' }] },
-      deliveryTrip: { count: async () => 0 },
-      vehicleTransfer: { count: async () => 0 },
+      // The journeys from another yard, counted in SQL on their partial indexes (0.2.0 step 5-15)
+      $queryRaw: async () => [{ n: 0 }],
     };
     fleet.core = svc.core;
     fleet.staff = { namesOf: async () => new Map([['usr-suresh', 'Suresh Kumar']]) };
@@ -544,11 +550,11 @@ async function main() {
 
   await check('trip detail stops carry the IRN and e-Way Bill number: the stop\'s own, else the order\'s for the same invoice; never another invoice\'s; null when neither has one', async () => {
     const stops = [
-      { orderId: 'o1', invoiceNo: 'CW-1', irn: 'IRN-STOP', ewbNo: 'EWB-STOP', papersMissing: [] as Paper[] },
-      { orderId: 'o2', invoiceNo: 'CW-2', irn: null, ewbNo: null, papersMissing: ['IRN', 'EWAY_BILL'] as Paper[] },
-      { orderId: 'o3', invoiceNo: 'CW-3', irn: null, ewbNo: null, papersMissing: ['IRN'] as Paper[] },
-      { orderId: 'o4', invoiceNo: null, irn: null, ewbNo: null, papersMissing: ['INVOICE'] as Paper[] },
-      { orderId: 'o5', invoiceNo: 'CW-5', irn: 'IRN-5', ewbNo: null, papersMissing: [] as Paper[] },
+      { orderId: 'o1', invoiceNo: 'CW-1', invoicedAt: '2026-11-20T05:00:00.000Z', irn: 'IRN-STOP', ewbNo: 'EWB-STOP', papersMissing: [] as Paper[] },
+      { orderId: 'o2', invoiceNo: 'CW-2', invoicedAt: '2026-11-20T05:00:00.000Z', irn: null, ewbNo: null, papersMissing: ['IRN', 'EWAY_BILL'] as Paper[] },
+      { orderId: 'o3', invoiceNo: 'CW-3', invoicedAt: '2026-11-20T05:00:00.000Z', irn: null, ewbNo: null, papersMissing: ['IRN'] as Paper[] },
+      { orderId: 'o4', invoiceNo: null, invoicedAt: null, irn: null, ewbNo: null, papersMissing: ['INVOICE'] as Paper[] },
+      { orderId: 'o5', invoiceNo: 'CW-5', invoicedAt: '2026-11-20T05:00:00.000Z', irn: 'IRN-5', ewbNo: null, papersMissing: [] as Paper[] },
     ];
     let asked: string[] = [];
     const svc = Object.create(DispatchService.prototype) as any;
@@ -590,7 +596,7 @@ async function main() {
     const reader = Object.create(OrderReaderService.prototype) as any;
     reader.pool = {
       query: async (sql: string, params: unknown[]) => {
-        assert.match(sql, /einvoice->>'irn' AS irn, eway_bill->>'ewbNo' AS ewb_no\s+FROM v_dispatch_orders WHERE order_id = ANY\(\$1::text\[\]\) LIMIT \$2/);
+        assert.match(sql, /einvoice->>'irn' AS irn, eway_bill->>'ewbNo' AS ewb_no\s+FROM v_dispatch_orders WHERE order_id = ANY\(\$1::uuid\[\]\) LIMIT \$2/);
         assert.deepStrictEqual(params, [['o1', 'o2'], 2]);
         return { rows: [{ order_id: 'o1', invoice_no: 'CW-1', irn: 'IRN', ewb_no: '' }] };
       },
@@ -613,7 +619,11 @@ async function main() {
     } as any);
     const stop = (over: Record<string, unknown> = {}) => ({ id: 's1', tripId: 't1', orderId: 'o1', orderNo: 'ORD-1', status: 'PENDING', invoiceNo: 'CW-1', einvoice: { status: 'PENDING_RETRY' }, ewayBill: { id: 'ewb-1', status: 'PENDING_RETRY', vehicleNo: 'KL01AB1234' }, collectable: D(0), ...over });
     const missing = async (over?: Record<string, unknown>) => (await papers.check([stop(over) as any]))[0].missing;
-    assert.deepStrictEqual(await missing({ invoiceNo: null }), ['INVOICE']);
+    // No number yet (0.2.0 step 4-2: Tally gives it after the release): the IRN and e-Way Bill wait with it; the order's number counts
+    assert.deepStrictEqual(await missing({ invoiceNo: null }), ['INVOICE', 'IRN', 'EWAY_BILL']);
+    held.set('o1', { invoiceNo: 'CW-1', einvoice: null, ewayBill: null });
+    assert.deepStrictEqual(await missing({ invoiceNo: null }), ['IRN', 'EWAY_BILL'], 'the number came to the order');
+    held.clear();
     assert.deepStrictEqual(await missing(), ['IRN', 'EWAY_BILL']);
     assert.deepStrictEqual(await missing({ einvoice: null, ewayBill: null }), [], 'an unregistered buyer, within the limit');
     held.set('o1', { invoiceNo: 'CW-9', einvoice: { irn: 'I' }, ewayBill: { ewbNo: 'E' } });
@@ -634,7 +644,7 @@ async function main() {
     const updates: any[] = [];
     const vehicle = { id: 'v1', regNumber: 'KL-01-AB-1234', currentOdometer: D(100), currentYardId: 'y1' };
     const trip: any = { id: 't1', tripNumber: 'TRIP-1', companyId: 'CTL', driverId: SURESH.id, status: 'STAGED', vehicle, stops: [stop()] };
-    const tx = { vehicle: { update: async () => undefined }, tripStop: { update: async (a: any) => void updates.push(a) } };
+    const tx = { vehicle: { update: async () => undefined }, tripStop: { updateMany: async (a: any) => void updates.push(a) } };
     const svc = Object.assign(Object.create(DriverService.prototype), {
       papers,
       core: {
@@ -671,7 +681,7 @@ async function main() {
 
   await check('a stop holds its invoice\'s money: freight inside the rounding, COD collects it, a returned order keeps its freight once, and the release takes compliance\'s figures', async () => {
     const D = (v: number | string) => new Prisma.Decimal(v);
-    const order = (over: Record<string, unknown> = {}) => ({ orderId: 'o1', orderNo: 'ORD-1', companyId: 'CTL', customerId: 'c1', status: 'VERIFIED', deliveryRequired: true, invoiceNo: null, paymentMode: 'CASH', grandTotal: D(1860), roundOff: D('0.30'), extraCharges: D(0), amountReceived: D(0), placeOfSupply: '32', ...over });
+    const order = (over: Record<string, unknown> = {}) => ({ orderId: 'o1', orderNo: 'ORD-1', companyId: 'CTL', customerId: 'c1', status: 'VERIFIED', deliveryRequired: true, invoiceNo: null, paymentMode: 'CASH', grandTotal: D(1860), roundOff: D('0.30'), extraCharges: D(0), amountReceived: D(0), placeOfSupply: '32', isInterState: false, ...over });
     let current: any = order();
     const assembler = new StopAssemblerService({ findOrders: async () => new Map([['o1', current]]), findLines: async () => [] } as any, { findContacts: async () => new Map() } as any, { findLiveStop: async () => null } as any);
     const money = async (extraCharges?: number) => {
@@ -679,18 +689,29 @@ async function main() {
       return [data.grandTotal, data.extraCharges, data.collectable].map(Number);
     };
     assert.deepStrictEqual(await money(), [1860, 0, 1860]);
-    // 1859.70 + 100.40 = 1960.10: the invoice is 1960, where 1860 + 100.40 was 1960.40
-    assert.deepStrictEqual(await money(100.4), [1859.6, 100.4, 1960]);
+    // 1859.70 + 100.40 with its GST at 18% (9.04 + 9.04, D2-52) = 1978.18: the invoice is 1978, and grandTotal keeps the freight's GST
+    assert.deepStrictEqual(await money(100.4), [1877.6, 100.4, 1978]);
     current = order({ paymentMode: 'CREDIT' });
-    assert.deepStrictEqual(await money(100.4), [1859.6, 100.4, 0]);
+    assert.deepStrictEqual(await money(100.4), [1877.6, 100.4, 0]);
     // Returned to the depot: its total has the freight already, whatever the new trip's form says
-    current = order({ status: 'RETURNED_TO_DEPOT', invoiceNo: 'CW-1', grandTotal: D(1960), extraCharges: D('100.40'), roundOff: D('-0.10') });
-    assert.deepStrictEqual(await money(50), [1859.6, 100.4, 1960]);
+    current = order({ status: 'RETURNED_TO_DEPOT', invoiceNo: 'CW-1', invoicedAt: new Date('2026-11-20T05:00:00.000Z'), grandTotal: D(1978), extraCharges: D('100.40'), roundOff: D('-0.18') });
+    assert.deepStrictEqual(await money(50), [1877.6, 100.4, 1978]);
+    // A Ship to (0.2.0 D2-52, D8): the run sheet's address is the Ship to's, and the customer's own distance does not apply (null)
+    const contacts = new Map([['c1', { address: '1 Ledger Street', distanceKm: 18, phone: null, gstin: null, stateCode: '32' }]]);
+    const withShip = new StopAssemblerService({ findOrders: async () => new Map([['o1', order({ shipTo: 'Lake View Kitchen, 4 Lake Road, Kollam 691001' })]]), findLines: async () => [] } as any, { findContacts: async () => contacts } as any, { findLiveStop: async () => null } as any);
+    const [{ data: shipped }] = await withShip.assemble('CTL', [{ orderId: 'o1', priority: 1 }]);
+    assert.deepStrictEqual([shipped.customerAddress, shipped.distanceKm], ['Lake View Kitchen, 4 Lake Road, Kollam 691001', null]);
+    const plain = new StopAssemblerService({ findOrders: async () => new Map([['o1', order()]]), findLines: async () => [] } as any, { findContacts: async () => contacts } as any, { findLiveStop: async () => null } as any);
+    const [{ data: own }] = await plain.assemble('CTL', [{ orderId: 'o1', priority: 1 }]);
+    assert.deepStrictEqual([own.customerAddress, own.distanceKm], ['1 Ledger Street', 18]);
+    // Inter-state: 1859.70 + 100.40 with IGST 18.07 = 1978.17, so 1978 too
+    current = order({ isInterState: true });
+    assert.deepStrictEqual(await money(100.4), [1877.6, 100.4, 1978]);
 
     // The release: checked whole first, then minted with the order's total as it stands; compliance's answer is what the stop keeps
     const calls: any[] = [];
     let expired = false;
-    const docs = { invoiceNo: 'CW-1', einvoice: null, ewayBill: null, einvoiceStatus: 'PENDING_RETRY', ewayBillStatus: 'NOT_APPLICABLE', ewayBillId: null, ewayBillVehicleNo: null, otherCharges: 100.4, roundOff: -0.1, invoiceValue: 1960 };
+    const docs = { invoiceNo: 'CW-1', einvoice: null, ewayBill: null, einvoiceStatus: 'PENDING_RETRY', ewayBillStatus: 'NOT_APPLICABLE', ewayBillId: null, ewayBillVehicleNo: null, freight: 100.4, otherCharges: 0, roundOff: -0.18, invoiceValue: 1978 };
     const minting = new InvoiceMintingService({
       generateDocuments: async (_t: string, b: any) => (calls.push(b), docs),
       releaseCheck: async (_t: string, _c: string, ids: string[]) => {
@@ -709,15 +730,25 @@ async function main() {
       minting,
       staff: { namesOf: async () => new Map() },
       core: { findCompanyTripOrThrow: async () => trip, findTripOrThrow: async () => ({ ...trip, stops: [{ ...row, ...saved[0] }] }), moveStatus: async () => undefined, audit: async () => undefined, publish: async (_x: any, _t: string, _k: string, p: any) => void events.push(p) },
-      prisma: { $transaction: async (run: any) => run({ tripStop: { update: async ({ data }: any) => void saved.push(data) } }) },
+      prisma: { deliveryTrip: { updateMany: async () => ({ count: 1 }) }, $transaction: async (run: any) => run({ tripStop: { update: async ({ data }: any) => void saved.push(data) } }) },
     }) as DispatchService;
     const release = () => withLogs(() => svc.releaseTrip({ id: 'u', role: 'B' }, 'tok', 't1', 'CTL'));
     await release();
     assert.deepStrictEqual(calls[0], ['o1'], 'checked before the first number');
-    assert.deepStrictEqual([calls[1].otherCharges, calls[1].totalValue], [100.4, 1960], 'the order as it stands, not as it was assigned');
-    assert.deepStrictEqual([saved[0].grandTotal, saved[0].extraCharges, saved[0].collectable].map(Number), [1859.6, 100.4, 1960]);
+    assert.deepStrictEqual([calls[1].otherCharges, calls[1].totalValue], [100.4, 1978], 'the order as it stands, not as it was assigned');
+    // A stop with no distance sends null, never 0 as if it were real (0.2.0 D2-52, D6); a known one as it is
+    assert.strictEqual(calls[1].distanceKm, null);
+    await minting.mintForStop('tok', 'CTL', { ...row, distanceKm: D('42.50') } as any, { regNumber: 'KL-01-AB-1234' } as any);
+    assert.strictEqual(calls[calls.length - 1].distanceKm, 42.5);
+    // Part B follows the goods (move-stop, add-stop): compliance's tallyAlter of the bill comes back with it (0.2.0 piece 13a)
+    const partB = new InvoiceMintingService({ updateEwayVehicle: async () => ({ vehicleNo: 'KL01CD5678', tallyAlter: 'REQUESTED' }) } as any);
+    const kept = await partB.keepDocuments('tok', 'CTL', { ...row, invoiceNo: 'CW-1', ewayBill: { id: 'e1', ewbNo: 'EWB-1', vehicleNo: 'KL01AB1234', status: 'ACTIVE' } } as any, { regNumber: 'KL-01-CD-5678' } as any);
+    assert.deepStrictEqual(kept.partB, { from: 'KL01AB1234', to: 'KL01CD5678', tallyAlter: 'REQUESTED' });
+    const same = await partB.keepDocuments('tok', 'CTL', { ...row, invoiceNo: 'CW-1', ewayBill: { id: 'e1', vehicleNo: 'KL01CD5678', status: 'ACTIVE' } } as any, { regNumber: 'KL-01-CD-5678' } as any);
+    assert.strictEqual(same.partB, null, 'the same vehicle asks compliance nothing');
+    assert.deepStrictEqual([saved[0].grandTotal, saved[0].extraCharges, saved[0].collectable].map(Number), [1877.6, 100.4, 1978]);
     assert.deepStrictEqual(saved[0].einvoice, { status: 'PENDING_RETRY' });
-    assert.deepStrictEqual([events[0].orders[0].grandTotal, events[0].orders[0].extraCharges, events[0].orders[0].einvoice], [1960, 100.4, null], 'a document still waited for is not sent as one');
+    assert.deepStrictEqual([events[0].orders[0].grandTotal, events[0].orders[0].extraCharges, events[0].orders[0].einvoice], [1978, 100.4, null], 'a document still waited for is not sent as one');
     // Refused whole: expired stock on one order, and nothing is minted
     calls.length = 0;
     expired = true;
@@ -725,25 +756,81 @@ async function main() {
     assert.strictEqual(calls.length, 0);
   });
 
+  await check('5-11b: an expired e-Way Bill on an invoiced stop is refused in plain words (409 EWAY_BILL_EXPIRED_ON_STOP): Extend inside the window, Revoke past it; each stop named with its bill; never "the trip has started"', async () => {
+    const bill = (orderId: string, canExtend: boolean) => ({ orderId, docNo: `CW-000${orderId.slice(-1)}/26-27`, ewayBillId: `ewb-${orderId}`, ewbNo: `36100000000${orderId.slice(-1)}`, status: 'EXPIRED', validUpto: '2026-12-07T18:29:00.000Z', extendableUntil: '2026-12-08T02:29:00.000Z', canExtend });
+    const stops = [{ id: 's1', orderId: 'o1', orderNo: 'ORD-1' }, { id: 's2', orderId: 'o2', orderNo: 'ORD-2' }, { id: 's3', orderId: 'o3', orderNo: 'ORD-3' }];
+    assert.strictEqual(expiredEwayRefusal(stops, []), null, 'nothing expired, nothing refused');
+    const r = expiredEwayRefusal(stops, [bill('o1', true), bill('o3', false)])!;
+    assert.strictEqual(r.error, 'EWAY_BILL_EXPIRED_ON_STOP');
+    assert.deepStrictEqual(r.details.stops.map((s) => [s.stopId, s.orderId, s.ewayBillId, s.canExtend]), [['s1', 'o1', 'ewb-o1', true], ['s3', 'o3', 'ewb-o3', false]]);
+    assert.strictEqual(r.details.stops[0].validUpto, '2026-12-07T18:29:00.000Z');
+    assert.strictEqual(r.details.stops[0].extendableUntil, '2026-12-08T02:29:00.000Z');
+    assert.ok(r.message.startsWith('Release held, no new invoice was made.'), r.message);
+    assert.ok(r.message.includes('ORD-1: its e-Way Bill 361000000001 (invoice CW-0001/26-27) expired on 07 Dec 2026, 11:59 pm; it can be extended until 08 Dec 2026, 7:59 am. Extend it, or take the order off this trip.'), r.message);
+    assert.ok(r.message.includes('ORD-3: its e-Way Bill 361000000003 (invoice CW-0003/26-27) expired on 07 Dec 2026, 11:59 pm and can no longer be extended (the window closed on 08 Dec 2026, 7:59 am). Revoke the order from this trip'), r.message);
+    assert.ok(!r.message.includes('ORD-2'));
+    for (const by of ['release', 'add', 'move'] as const) {
+      const said = expiredEwayRefusal(stops, [bill('o1', true), bill('o3', false)], by)!.message;
+      assert.ok(!/started|on the road/i.test(said), said);
+    }
+    assert.ok(expiredEwayRefusal(stops, [bill('o1', true)], 'move')!.message.startsWith('Not moved, Part B unchanged.'));
+    assert.ok(expiredEwayRefusal(stops, [bill('o3', false)], 'add')!.message.includes('a new e-Way Bill cannot be made for the same invoice'));
+
+    // assertReleasable: one call for every stop, invoiced or not; an older compliance without ewayBillsExpired passes
+    const asked: string[][] = [];
+    let answer: any = { ready: true, ewayBillsExpired: [bill('o3', false)] };
+    const minting = new InvoiceMintingService({ releaseCheck: async (_t: string, _c: string, ids: string[]) => (asked.push(ids), answer) } as any);
+    await assert.rejects(minting.assertReleasable('tok', 'CTL', stops), (e: any) => e.getStatus() === 409 && e.getResponse().details.stops[0].stopId === 's3');
+    assert.deepStrictEqual(asked, [['o1', 'o2', 'o3']]);
+    answer = { ready: true };
+    await minting.assertReleasable('tok', 'CTL', stops);
+    await minting.assertReleasable('tok', 'CTL', []);
+    assert.strictEqual(asked.length, 2, 'no stops, no call');
+
+    // An order event meeting a trip that is releasing, or one released under it, is tried again (an outage to parking), never parked as
+    // a refusal: a revoke during a release reaches its stop once the release has settled
+    for (const code of ['TRIP_RELEASING', 'TRIP_INVALID_STATE']) {
+      const settled = settlingAsOutage(new ConflictException({ error: code, message: 'x' }));
+      assert.ok(isTransient(settled) && !isRefusal(settled), code);
+    }
+    const other = new ConflictException({ error: 'ORDER_ALREADY_ON_TRIP', message: 'x' });
+    assert.strictEqual(settlingAsOutage(other), other, 'a real refusal stays one');
+    assert.ok(isRefusal(settlingAsOutage(other)));
+
+    // Invoiced by a release of this trip that did not finish: younger than its stop, and the trip still at the gate
+    const made = new Date('2026-12-08T04:00:00.000Z');
+    assert.strictEqual(invoicedByEarlierAttempt({ invoicedAt: new Date('2026-12-08T05:00:00.000Z'), createdAt: made }, 'LOAD_CHECKED'), true);
+    assert.strictEqual(invoicedByEarlierAttempt({ invoicedAt: new Date('2026-12-08T05:00:00.000Z'), createdAt: made }, 'LOADING'), true);
+    assert.strictEqual(invoicedByEarlierAttempt({ invoicedAt: new Date('2026-12-01T05:00:00.000Z'), createdAt: made }, 'LOAD_CHECKED'), false, 'returned to the depot with its invoice');
+    assert.strictEqual(invoicedByEarlierAttempt({ invoicedAt: new Date('2026-12-08T05:00:00.000Z'), createdAt: made }, 'STAGED'), false, 'released');
+    assert.strictEqual(invoicedByEarlierAttempt({ invoicedAt: null, createdAt: made }, 'LOAD_CHECKED'), false);
+  });
+
   await check('the e-Way Bill need on trip stops: by the book\'s threshold before the invoice, by compliance\'s standing invoice after; null with the reader off, unreachable or holding nothing', async () => {
     // Off: COMPLIANCE_READ_DATABASE_URL unset (or blank) starts the service with one line saying so, and the flag reads null
     for (const unset of [undefined, '  ']) {
       const lines: string[] = [];
-      const off = await withLogs(() => new ComplianceReaderService({ get: (key: string, fallback?: string) => (key === 'COMPLIANCE_READ_DATABASE_URL' ? unset : fallback) } as any), lines);
+      const off = await withLogs(() => new ComplianceReaderService({ get: (key: string, fallback?: string) => (key === 'COMPLIANCE_READ_DATABASE_URL' ? unset : fallback) } as any, {} as any), lines);
       assert.strictEqual(off.enabled, false);
       assert.deepStrictEqual(lines, ['COMPLIANCE_READ_DATABASE_URL is not set: the e-Way Bill need on trip stops is off (ewayBillNeeded and ewayStatus read null)']);
       assert.strictEqual(await off.ewayThreshold('CTL'), null);
       assert.strictEqual((await off.liveDocuments('CTL', ['o1'])).size, 0);
       await off.onModuleDestroy();
     }
-    const on = await withLogs(() => new ComplianceReaderService({ get: (key: string, fallback?: string) => (key === 'COMPLIANCE_READ_DATABASE_URL' ? 'postgresql://choice_compliance_reader:x@localhost:5432/choice_compliance_db' : fallback) } as any));
+    const on = await withLogs(() => new ComplianceReaderService({ get: (key: string, fallback?: string) => (key === 'COMPLIANCE_READ_DATABASE_URL' ? 'postgresql://choice_compliance_reader:x@localhost:5432/choice_compliance_db' : fallback) } as any, {} as any));
     assert.strictEqual(on.enabled, true, 'a pool is made, and connects only when read');
     await on.onModuleDestroy();
 
-    // On: the threshold from v_system_settings, the standing invoices from v_live_order_documents
+    // On: the threshold from the settings snapshot (0.2.0 D2-47), the standing invoices from v_live_order_documents
     const queries: Array<[string, unknown[]]> = [];
     let threshold: Array<{ eway_threshold: string }> = [{ eway_threshold: '50000.00' }];
     const reader = Object.create(ComplianceReaderService.prototype) as any;
+    reader.snapshot = {
+      current: async () => {
+        if (threshold.length === 0) throw new Error('503 SETTINGS_UNAVAILABLE');
+        return { version: 1, settings: { ewayThreshold: threshold[0].eway_threshold } };
+      },
+    };
     reader.pool = {
       query: async (sql: string, params: unknown[]) => {
         queries.push([sql.replace(/\s+/g, ' ').trim(), params]);
@@ -760,12 +847,12 @@ async function main() {
     const svc = Object.create(DispatchService.prototype) as any;
     svc.complianceView = reader;
     const stops = [
-      { orderId: 'o1', invoiceNo: null, grandTotal: 49900, extraCharges: 100.5 },
-      { orderId: 'o2', invoiceNo: null, grandTotal: 49900, extraCharges: 100 },
-      { orderId: 'o3', invoiceNo: 'CW-3', grandTotal: 70000, extraCharges: 0 },
-      { orderId: 'o4', invoiceNo: 'CW-4', grandTotal: 1200, extraCharges: 0 },
-      { orderId: 'o5', invoiceNo: 'CW-5', grandTotal: 80000, extraCharges: 0 },
-      { orderId: 'o6', invoiceNo: 'CW-6', grandTotal: 90000, extraCharges: 0 },
+      { orderId: 'o1', invoiceNo: null, invoicedAt: null, grandTotal: 49900, extraCharges: 100.5 },
+      { orderId: 'o2', invoiceNo: null, invoicedAt: null, grandTotal: 49900, extraCharges: 100 },
+      { orderId: 'o3', invoiceNo: 'CW-3', invoicedAt: '2026-11-20T05:00:00.000Z', grandTotal: 70000, extraCharges: 0 },
+      { orderId: 'o4', invoiceNo: 'CW-4', invoicedAt: '2026-11-20T05:00:00.000Z', grandTotal: 1200, extraCharges: 0 },
+      { orderId: 'o5', invoiceNo: 'CW-5', invoicedAt: '2026-11-20T05:00:00.000Z', grandTotal: 80000, extraCharges: 0 },
+      { orderId: 'o6', invoiceNo: 'CW-6', invoicedAt: '2026-11-20T05:00:00.000Z', grandTotal: 90000, extraCharges: 0 },
     ];
     const need = async () => (await (svc as DispatchService).withEwayBill('CTL', stops)).map((s) => [s.orderId, s.ewayBillNeeded, s.ewayStatus]);
     assert.deepStrictEqual(await need(), [
@@ -777,27 +864,45 @@ async function main() {
       ['o6', null, null], // no standing invoice (cancelled) or not known to compliance
     ]);
     assert.deepStrictEqual(queries, [
-      ['SELECT eway_threshold FROM v_system_settings WHERE company_id = $1 LIMIT 1', ['CTL']],
-      ['SELECT order_id, doc_no, einvoice_status, eway_status FROM v_live_order_documents WHERE company_id = $1 AND order_id = ANY($2::text[]) LIMIT $3', ['CTL', ['o3', 'o4', 'o5', 'o6'], 4]],
+      ['SELECT order_id, doc_no, einvoice_status, eway_status, eway_bill_id, eway_valid_upto, eway_extendable_until FROM v_live_order_documents WHERE company_id = $1 AND order_id = ANY($2::uuid[]) LIMIT $3', ['CTL', ['o3', 'o4', 'o5', 'o6'], 4]],
     ]);
-    // A book with no settings row in compliance: not yet invoiced reads null; a stop already invoiced still reads its invoice
+    // The snapshot refused (none, or past 12 hours): not yet invoiced reads null; a stop already invoiced still reads its invoice
     threshold = [];
     assert.deepStrictEqual((await need()).slice(0, 3), [['o1', null, null], ['o2', null, null], ['o3', true, 'ACTIVE']]);
     // Only invoiced stops: the threshold is not read
     queries.length = 0;
     await (svc as DispatchService).withEwayBill('CTL', stops.slice(2, 4));
     assert.deepStrictEqual(queries.map(([sql]) => sql.includes('v_live_order_documents')), [true]);
-    // Unreachable: every stop reads null, and the trip still answers
+    // 5-11b: an issued bill carries its id, validity and extend window; EXPIRED, or ACTIVE past validUpto, reads expired
+    const hour = 3_600_000;
+    const past = new Date(Date.now() - 2 * hour);
+    const ahead = new Date(Date.now() + 2 * hour);
+    const bill = (order_id: string, eway_status: string, valid: Date) => ({ order_id, doc_no: `CW-${order_id}`, einvoice_status: 'GENERATED', eway_status, eway_bill_id: `ewb-${order_id}`, eway_valid_upto: valid, eway_extendable_until: new Date(valid.getTime() + 8 * hour) });
+    reader.pool = { query: async () => ({ rows: [bill('x1', 'EXPIRED', past), bill('x2', 'ACTIVE', past), bill('x3', 'ACTIVE', ahead), bill('x4', 'CANCELLED', past)] }) };
+    const invoiced = (orderId: string) => ({ orderId, invoiceNo: `CW-${orderId}`, invoicedAt: '2026-12-08T05:00:00.000Z', grandTotal: 70000, extraCharges: 0 });
+    const states = await (svc as DispatchService).withEwayBill('CTL', ['x1', 'x2', 'x3', 'x4'].map(invoiced));
+    assert.deepStrictEqual(states.map((s) => [s.orderId, s.ewayStatus, s.ewayExpired, s.ewayBillId]), [
+      ['x1', 'EXPIRED', true, 'ewb-x1'],
+      ['x2', 'ACTIVE', true, 'ewb-x2'], // the sweep has not run yet
+      ['x3', 'ACTIVE', false, 'ewb-x3'],
+      ['x4', 'CANCELLED', false, 'ewb-x4'], // cancelled is not expired: it never moves
+    ]);
+    assert.strictEqual(states[0].ewayValidUpto, past.toISOString());
+    assert.strictEqual(states[0].ewayExtendableUntil, new Date(past.getTime() + 8 * hour).toISOString());
+
+    // Unreachable, and the snapshot refused: every stop reads null, and the trip still answers
+    threshold = [];
     reader.pool = { query: async () => { throw new Error('connection refused'); } };
     assert.ok((await withLogs(need)).every(([, needed, status]) => needed === null && status === null));
 
     // GET /dispatch/trips/:id carries both on each stop, beside the IRN and e-Way Bill number
-    reader.pool = { query: async (sql: string) => ({ rows: sql.includes('v_system_settings') ? [{ eway_threshold: '0' }] : [{ order_id: 'o3', doc_no: 'CW-3', einvoice_status: 'GENERATED', eway_status: 'PART_A' }] }) };
+    threshold = [{ eway_threshold: '0' }];
+    reader.pool = { query: async () => ({ rows: [{ order_id: 'o3', doc_no: 'CW-3', einvoice_status: 'GENERATED', eway_status: 'PART_A' }] }) };
     svc.orders = { documentsOf: async () => new Map() };
     svc.staff = { namesOf: async () => new Map() };
     const tripStops = [
-      { orderId: 'o1', invoiceNo: null, grandTotal: 10, extraCharges: 0, irn: null, ewbNo: null, papersMissing: [] },
-      { orderId: 'o3', invoiceNo: 'CW-3', grandTotal: 70000, extraCharges: 0, irn: 'IRN-3', ewbNo: 'EWB-3', papersMissing: [] },
+      { orderId: 'o1', invoiceNo: null, invoicedAt: null, grandTotal: 10, extraCharges: 0, irn: null, ewbNo: null, papersMissing: [] },
+      { orderId: 'o3', invoiceNo: 'CW-3', invoicedAt: '2026-11-20T05:00:00.000Z', grandTotal: 70000, extraCharges: 0, irn: 'IRN-3', ewbNo: 'EWB-3', papersMissing: [] },
     ];
     svc.core = { findCompanyTripOrThrow: async () => ({}), toTripView: () => ({ tripId: 't1', companyId: 'CTL', driverId: 'usr-suresh', collectorId: null, securityId: null, loadCheckedBy: null, releasedBy: null, stops: tripStops }) };
     const view = await (svc as DispatchService).getTrip('t1', 'CTL');
@@ -832,10 +937,11 @@ async function main() {
     events.length = 0;
     const onRoad = { id: 's1', tripId: 't1', orderId: 'o1', orderNo: 'ORD-1', status: 'PENDING', priority: 1, lines: [], einvoice: null, ewayBill: null, extraCharges: new Prisma.Decimal(0), trip: { tripNumber: 'TRIP-2026-0001', companyId: 'CTL', status: 'OUT_FOR_DELIVERY', vehicle } };
     const target = { id: 't2', tripNumber: 'TRIP-2026-0002', companyId: 'CTL', status: 'LOADING', driverId: 'usr-rajesh', stops: [], vehicle: { id: 'v2', regNumber: 'KL-01-CD-5678' } };
-    svc.core = { publish, audit, requireReason: (r: string) => r, findLiveStop: async () => onRoad, assertStopInCompany: () => undefined, findCompanyTripOrThrow: async () => target };
+    svc.core = { publish, audit, requireReason: (r: string) => r, findLiveStop: async () => onRoad, assertStopInCompany: () => undefined, findCompanyTripOrThrow: async () => target, moveStopFrom: async () => undefined, holdNotReleasing: async () => undefined, assertRoomForStop: async () => undefined };
     const tx = { tripStop: { update: async () => undefined, findUnique: async () => null, create: async () => undefined }, tripOverrideLog: { create: async () => undefined } };
     svc.prisma = { $transaction: async (run: any) => run(tx) };
-    await (svc as DispatchService).moveStop({ id: ARUN.id, role: 'ADMIN' }, 'token', 'o1', 'CTL', { toTripId: 't2', reason: 'Closer route' });
+    const moved = await (svc as DispatchService).moveStop({ id: ARUN.id, role: 'ADMIN' }, 'token', 'o1', 'CTL', { toTripId: 't2', reason: 'Closer route' });
+    assert.strictEqual(moved.ewayBillTallyAlter, null, 'a trip at the gate moves Part B at its release');
     assert.deepStrictEqual(events.map((e) => [e.type, e.key]), [[KAFKA_EVENTS.STOP_MOVED, 't1']]);
     assert.deepStrictEqual(Object.keys(events[0].payload), ['orderId', 'fromTripId', 'toTripId', 'toTripNumber', 'toTripStatus', 'priority', 'reason', 'by', 'driverId']);
     assert.strictEqual(events[0].payload.driverId, 'usr-rajesh');
@@ -843,13 +949,14 @@ async function main() {
     // Stop added on the road: released on that trip (trip_released) and stop_added, both with its driver
     events.length = 0;
     const trip = { id: 't3', tripNumber: 'TRIP-2026-0003', companyId: 'CTL', status: 'OUT_FOR_DELIVERY', driverId: 'usr-biju', stops: [], vehicle };
-    svc.core = { publish, audit, requireReason: (r: string) => r, findCompanyTripOrThrow: async () => trip };
+    svc.core = { publish, audit, requireReason: (r: string) => r, findCompanyTripOrThrow: async () => trip, assertRoomForStop: async () => undefined };
     const data = { orderId: 'o7', orderNo: 'ORD-7', customerId: 'c7', customerName: 'Lulu', invoiceNo: null, extraCharges: new Prisma.Decimal(0), grandTotal: new Prisma.Decimal(500), lines: { create: [] } };
     svc.assembler = { assemble: async () => [{ data, order: { grandTotal: new Prisma.Decimal(500) } }] };
     svc.minting = { mintForStop: async () => ({ stopId: '', orderId: 'o7', invoiceNo: 'CW-7', irn: null, ewbNo: null, einvoice: null, ewayBill: null, invoice: null, reused: false, partB: null }) };
     const created = { ...stopRow, id: 's7', orderId: 'o7', orderNo: 'ORD-7', customerName: 'Lulu', invoiceNo: 'CW-7', status: 'PENDING' };
     svc.prisma = { $transaction: async (run: any) => run({ tripStop: { deleteMany: async () => undefined, create: async () => created }, tripOverrideLog: { create: async () => undefined } }) };
-    await (svc as DispatchService).addStop({ id: ARUN.id, role: 'ADMIN' }, 'token', 't3', 'CTL', { orderId: 'o7', reason: 'Urgent' });
+    const added = await (svc as DispatchService).addStop({ id: ARUN.id, role: 'ADMIN' }, 'token', 't3', 'CTL', { orderId: 'o7', reason: 'Urgent' });
+    assert.strictEqual(added.ewayBillTallyAlter, null, 'no Part B moved: nothing waits for Tally');
     assert.deepStrictEqual(events.map((e) => [e.type, e.payload.driverId]), [[KAFKA_EVENTS.TRIP_RELEASED, 'usr-biju'], [KAFKA_EVENTS.STOP_ADDED, 'usr-biju']]);
     assert.deepStrictEqual(Object.keys(events[1].payload), ['tripId', 'tripNumber', 'tripStatus', 'orderId', 'priority', 'reason', 'by', 'driverId']);
 
@@ -937,7 +1044,7 @@ async function main() {
   });
 
   await check('logistics:vehicle_manage guards every vehicle write; the reads keep the fleet\'s own; the MD (fleet_manage) cannot write', () => {
-    const writes = ['createVehicle', 'updateVehicle', 'retireVehicle', 'reinstateVehicle', 'startMaintenance', 'endMaintenance', 'addVehicleDocument', 'updateVehicleDocument', 'removeVehicleDocument'];
+    const writes = ['createVehicle', 'updateVehicle', 'retireVehicle', 'reinstateVehicle', 'startMaintenance', 'endMaintenance', 'correctMaintenance', 'cancelMaintenance', 'addVehicleDocument', 'updateVehicleDocument', 'removeVehicleDocument'];
     for (const method of writes) {
       assert.deepStrictEqual(Reflect.getMetadata(PERMISSIONS_KEY, (FleetController.prototype as any)[method]), [PERMISSIONS.VEHICLE_MANAGE], method);
     }
@@ -953,12 +1060,12 @@ async function main() {
     assert.strictEqual(as(ARUN, 'retireVehicle'), true);
   });
 
-  await check('papers in force: the latest validity of each kind counts, the first to run out comes first, run-out ones are marked', () => {
+  await check('papers in force: grouped per vehicle in the order PostgreSQL read them (first to run out first), run-out ones are marked', () => {
     const d = (s: string) => new Date(`${s}T00:00:00.000Z`);
+    // As readPapersInForce reads them: the latest of each kind only, by vehicle, then valid-until, then kind
     const rows = [
-      { id: 'a', vehicleId: 'v1', kind: 'INSURANCE' as const, number: 'OLD', validUntil: d('2026-01-31') },
-      { id: 'b', vehicleId: 'v1', kind: 'INSURANCE' as const, number: 'NEW', validUntil: d('2027-01-31') },
       { id: 'c', vehicleId: 'v1', kind: 'PUC' as const, number: 'P1', validUntil: d('2026-11-10') },
+      { id: 'b', vehicleId: 'v1', kind: 'INSURANCE' as const, number: 'NEW', validUntil: d('2027-01-31') },
       { id: 'e', vehicleId: 'v2', kind: 'FITNESS' as const, number: 'F1', validUntil: d('2026-12-01') },
     ];
     const papers = papersInForce(rows, '2026-11-18');
@@ -980,6 +1087,55 @@ async function main() {
     assert.deepStrictEqual(svc.fields({ regNumber: 'kl01ab1234', model: ' Tata Ace ', payloadCapacity: 750, ownership: 'OWN', ownerName: 'ignored' }), {
       regNumber: 'KL-01-AB-1234', model: 'Tata Ace', payloadCapacity: 750, ownership: 'OWN', ownerName: null, fuelType: null,
     });
+  });
+
+  await check('an open workshop stay: corrected (work, workshop, return date) with an audit of what changed; cancelled with a reason frees the vehicle; an ended one is refused', async () => {
+    const today = businessToday();
+    const vehicle = { id: 'v1', regNumber: 'KL-01-AB-1234', active: true, status: 'MAINTENANCE', currentOdometer: new Prisma.Decimal(100) };
+    const open = { id: 's1', vehicleId: 'v1', reason: 'Brakes', workshop: null, expectedBackOn: null, endedAt: null, cancelledAt: null };
+    const writes: any[] = [];
+    const audits: any[] = [];
+    const events: any[] = [];
+    let stay: any = { ...open };
+    const tx = {
+      $queryRaw: async () => [],
+      vehicleMaintenance: { updateMany: async (args: any) => (writes.push(args), { count: stay.endedAt ? 0 : 1 }) },
+      vehicle: { findUniqueOrThrow: async () => vehicle, update: async (args: any) => (writes.push(args), vehicle) },
+    };
+    const svc = Object.create(VehicleService.prototype) as any;
+    svc.prisma = { vehicle: { findUnique: async () => vehicle }, vehicleMaintenance: { findFirst: async ({ where }: any) => (where.id === stay.id && where.vehicleId === 'v1' ? stay : null) }, $transaction: async (run: any) => run(tx) };
+    svc.core = { audit: async (_tx: any, a: any) => audits.push(a), recordVehicleEvent: async (_tx: any, e: any) => events.push(e) };
+    svc.detail = async () => ({ id: 'v1' });
+
+    await svc.correctMaintenance(ARUN, 'v1', 's1', { reason: ' Brakes and clutch ', workshop: ' City Motors ', expectedBackOn: addDays(today, 3) });
+    assert.deepStrictEqual(writes[0].where, { id: 's1', vehicleId: 'v1', endedAt: null }, 'only while open');
+    assert.strictEqual(writes[0].data.reason, 'Brakes and clutch');
+    assert.strictEqual(writes[0].data.workshop, 'City Motors');
+    assert.strictEqual(audits[0].action, 'VEHICLE_MAINTENANCE_CORRECTED');
+    assert.match(audits[0].detail, /work "Brakes" to "Brakes and clutch"; workshop none to City Motors; expected back not set to/);
+    // Nothing changed writes nothing; a past return date is refused; a blank work is refused
+    writes.length = 0;
+    audits.length = 0;
+    await svc.correctMaintenance(ARUN, 'v1', 's1', { reason: 'Brakes' });
+    assert.strictEqual(writes.length + audits.length, 0);
+    await refuses(() => svc.correctMaintenance(ARUN, 'v1', 's1', { reason: 'Brakes', expectedBackOn: addDays(today, -1) }), 422, 'DATE_INVALID');
+    await refuses(() => svc.correctMaintenance(ARUN, 'v1', 's1', { reason: '  ' }), 422, 'REASON_REQUIRED');
+    await refuses(() => svc.correctMaintenance(ARUN, 'v1', 'other', { reason: 'Brakes' }), 404, 'MAINTENANCE_NOT_FOUND');
+
+    await svc.cancelMaintenance(ARUN, 'v1', 's1', { reason: 'Sent by mistake' });
+    const cancel = writes.find((w) => w.data?.cancelledAt);
+    assert.deepStrictEqual(cancel.where, { id: 's1', vehicleId: 'v1', endedAt: null });
+    assert.strictEqual(cancel.data.cancelReason, 'Sent by mistake');
+    assert.strictEqual(cancel.data.endedBy, ARUN.id);
+    assert.ok(!('endOdometer' in cancel.data) && !('cost' in cancel.data), 'no end reading or cost');
+    assert.deepStrictEqual(writes.find((w) => w.data?.status)?.data, { status: 'AVAILABLE' }, 'the vehicle is free again');
+    assert.strictEqual(events[0].eventType, 'MAINTENANCE_CANCELLED');
+    assert.strictEqual(audits[0].action, 'VEHICLE_MAINTENANCE_CANCELLED');
+    await refuses(() => svc.cancelMaintenance(ARUN, 'v1', 's1', { reason: ' ' }), 422, 'REASON_REQUIRED');
+
+    stay = { ...open, endedAt: new Date(), cancelledAt: new Date() };
+    await refuses(() => svc.cancelMaintenance(ARUN, 'v1', 's1', { reason: 'Again' }), 409, 'NOT_IN_MAINTENANCE', /already cancelled/);
+    await refuses(() => svc.correctMaintenance(ARUN, 'v1', 's1', { reason: 'Brakes' }), 409, 'NOT_IN_MAINTENANCE');
   });
 
   await check('retired vehicles leave the board, dispatch and transfers; a retired vehicle cannot take a trip', () => {
@@ -1086,6 +1242,127 @@ async function main() {
     const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
     await refuses(() => pipe.transform({ reason: '  no ' }, { type: 'body', metatype: YardReasonDto }), 400, 'Bad Request');
     assert.strictEqual((await pipe.transform({ kind: 'PARKING' }, { type: 'query', metatype: ListYardsQueryDto })).active, 'true', 'a picker leaves removed yards out');
+  });
+
+  await check('a photo store that refuses (12 Dec 2026, staging\'s Silo had no login): 503 STORAGE_UNAVAILABLE and nothing recorded; photos of a delivery not recorded are removed again', async () => {
+    const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+    const s3Refusal = Object.assign(new Error('The Access Key Id you provided does not exist in our records.'), { name: 'InvalidAccessKeyId', Code: 'InvalidAccessKeyId' });
+    let putFails: Error | null = null;
+    let putFailsOnCall = 0;
+    let getFails: Error | null = null;
+    const puts: string[] = [];
+    const deletes: string[] = [];
+    let deleteFails = false;
+    const provider = {
+      name: 'fake',
+      put: async (key: string, body: any) => {
+        for await (const _ of body) void _;
+        puts.push(key);
+        if (putFails && (!putFailsOnCall || puts.length === putFailsOnCall)) throw putFails;
+      },
+      get: async (key: string) => {
+        if (getFails) throw getFails;
+        throw new StorageObjectMissing(key);
+      },
+      delete: async (key: string) => {
+        deletes.push(key);
+        if (deleteFails) throw new Error('gone away');
+      },
+    };
+    const media = new MediaStorageService({ get: (_k: string, d?: string) => d } as any, provider as any);
+    const logs: string[] = [];
+
+    // store(): the store's refusal is 503 with the house's code, the log names the store's error code only (never a key or the bytes)
+    putFails = s3Refusal;
+    await withLogs(() => refuses(() => media.store(PNG, 't1', 'pod-ORD-1', 'POD_PHOTO_MANDATORY'), 503, 'STORAGE_UNAVAILABLE', /nothing was recorded/), logs);
+    assert.ok(logs.some((l) => l.includes('InvalidAccessKeyId') && l.includes('t1')), logs.join(' | '));
+    assert.ok(!logs.some((l) => l.includes('iVBOR')), 'no photo bytes in the log');
+    // An HTTP refusal of its own (not the store's) passes through unchanged; a photo that is not one stays a 422, never reaches the store
+    putFails = new ServiceUnavailableException({ error: 'SOMETHING_ELSE' });
+    await refuses(() => media.store(PNG, 't1', 'pod-ORD-1', 'POD_PHOTO_MANDATORY'), 503, 'SOMETHING_ELSE');
+    putFails = null;
+    puts.length = 0;
+    await refuses(() => media.store('data:image/png;base64,AAAA', 't1', 'pod-ORD-1', 'POD_PHOTO_MANDATORY'), 422, 'POD_PHOTO_MANDATORY');
+    await refuses(() => media.store('not a photo', 't1', 'pod-ORD-1', 'POD_PHOTO_MANDATORY'), 422, 'POD_PHOTO_MANDATORY');
+    assert.strictEqual(puts.length, 0, 'nothing written for a refused photo');
+    const url = await media.store(PNG, 't1', 'pod-ORD-1', 'POD_PHOTO_MANDATORY');
+    assert.match(url, /^\/logistics\/photos\/t1\/pod-ORD-1-[0-9a-f-]{36}\.png$/);
+
+    // read(): a missing photo is 404, a store that refuses is 503, never a bare 500
+    await refuses(() => media.read('t1', 'pod-ORD-1-x.png'), 404, 'PHOTO_NOT_FOUND');
+    getFails = s3Refusal;
+    await withLogs(() => refuses(() => media.read('t1', 'pod-ORD-1-x.png'), 503, 'STORAGE_UNAVAILABLE'));
+    getFails = null;
+    await refuses(() => media.read('t1', '../secret.png'), 404, 'PHOTO_NOT_FOUND');
+
+    // discard(): only our own photo paths, each once; a delete that fails is logged and the others still go; never throws
+    await media.discard([url, 'https://elsewhere.example/x.png', '/logistics/photos/t1/../../x.png', '/logistics/photos/t1/a/b.png']);
+    assert.deepStrictEqual(deletes, [`photos/${url.slice('/logistics/photos/'.length)}`]);
+    deletes.length = 0;
+    deleteFails = true;
+    const warned: string[] = [];
+    await withLogs(() => media.discard([url, url.replace('pod-ORD-1', 'pod-ORD-2')]), warned);
+    assert.strictEqual(deletes.length, 2, 'the second is tried after the first failed');
+    assert.ok(warned.some((l) => l.includes('kept, not removed')), warned.join(' | '));
+    deleteFails = false;
+
+    // The delivery: atomic. A refused store writes nothing (no transaction at all), and the stop stays PENDING for a retry
+    const D = (v: number) => new Prisma.Decimal(v);
+    let txCalls = 0;
+    let txFails: Error | null = null;
+    const stopRow = (collectable: number) => ({ id: 's1', tripId: 't1', orderId: 'o1', orderNo: 'ORD-1', status: 'PENDING', collectable: D(collectable), trip: { id: 't1', status: 'OUT_FOR_DELIVERY', driverId: SURESH.id, companyId: 'CTL' } });
+    let current = stopRow(0);
+    const svc = Object.assign(Object.create(DriverService.prototype), {
+      media,
+      papers: { assertPapers: async () => [], stamp: async () => undefined },
+      core: { findLiveStop: async () => current, assertTripStatus: () => undefined, audit: async () => undefined, publish: async () => undefined },
+      prisma: {
+        proofOfDelivery: { findUnique: async () => null },
+        tripStop: { findFirst: async () => null },
+        $transaction: async (run: any) => {
+          txCalls += 1;
+          if (txFails) throw txFails;
+          return run({ tripStop: { updateMany: async () => ({ count: 1 }) }, proofOfDelivery: { create: async () => undefined } });
+        },
+      },
+      assertDriver: () => undefined,
+      assertCollectionPermissions: () => undefined,
+      assertCheques: () => undefined,
+    }) as DriverService;
+    const deliver = (over: Partial<DeliverOrderDto> = {}) => svc.deliver(SURESH, 'o1', body({ podPhotoUrl: PNG, sourceRequestId: undefined, ...over }));
+    putFails = s3Refusal;
+    puts.length = 0;
+    await withLogs(() => refuses(() => deliver(), 503, 'STORAGE_UNAVAILABLE'));
+    assert.strictEqual(txCalls, 0, 'no transaction: the stop, the POD, the audit and the event are untouched');
+    putFails = null;
+
+    // The transaction refuses after the photo was kept (the stop delivered meanwhile on another phone): the photo is removed, the 409 stands
+    deletes.length = 0;
+    txFails = new ConflictException({ error: 'TRIP_INVALID_STATE' });
+    await refuses(() => deliver(), 409, 'TRIP_INVALID_STATE');
+    assert.strictEqual(txCalls, 1);
+    assert.strictEqual(deletes.length, 1, 'the POD photo kept for it is removed');
+    assert.match(deletes[0], /^photos\/t1\/pod-ORD-1-/);
+    txFails = null;
+
+    // COD with two cheques: the second cheque's photo is refused, so the POD and the first cheque photo go, nothing is recorded
+    current = stopRow(300);
+    const cheque = (n: number) => ({ mode: 'CHEQUE', amount: 150, reference: `00012${n}`, bankName: 'SBI', chequeDate: '2026-12-12', photoUrl: PNG });
+    deletes.length = 0;
+    puts.length = 0;
+    putFails = s3Refusal;
+    putFailsOnCall = 3;
+    await withLogs(() => refuses(() => deliver({ collection: [cheque(1), cheque(2)] as any }), 503, 'STORAGE_UNAVAILABLE'));
+    assert.strictEqual(puts.length, 3, 'one at a time: the POD, cheque 1, then cheque 2 refused');
+    assert.deepStrictEqual(deletes.map((k) => k.split('/')[2].replace(/-[0-9a-f-]{36}\.png$/, '')), ['pod-ORD-1', 'cheque-ORD-1-1']);
+    assert.strictEqual(txCalls, 1, 'still only the one refused transaction above');
+    putFails = null;
+    putFailsOnCall = 0;
+
+    // And the same delivery goes once the store answers: one transaction, nothing removed
+    deletes.length = 0;
+    const done = await deliver({ collection: [cheque(1), cheque(2)] as any });
+    assert.deepStrictEqual([done.status, done.collected, txCalls, deletes.length], ['DELIVERED', 300, 2, 0]);
   });
 
   const failed = results.filter((r) => !r.ok);

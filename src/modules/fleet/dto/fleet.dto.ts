@@ -215,6 +215,26 @@ export class StartMaintenanceDto {
   workshop?: string;
 }
 
+/**
+ * PUT /fleet/vehicles/:id/maintenance/:stayId: corrects an open stay. The whole of what can be corrected: the work, the
+ * workshop and the expected return (today or later); a field left out is cleared. When it went in stays as recorded.
+ */
+export class CorrectMaintenanceDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  reason: string;
+
+  @IsOptional()
+  @CalendarDate('expectedBackOn')
+  expectedBackOn?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  workshop?: string | null;
+}
+
 export class EndMaintenanceDto {
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })

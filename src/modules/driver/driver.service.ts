@@ -14,7 +14,7 @@ import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { assertCompanyAllowed } from '../../common/utils/company-access.util';
 import { isWildcard, PERMISSIONS } from '../../common/constants/permissions.constant';
 import { DispatchService } from '../dispatch/dispatch.service';
-import { issuedSince, StopPapersService } from '../trips/stop-papers.service';
+import { StopPapersService } from '../trips/stop-papers.service';
 import { boundedList } from '../../common/dto/bounded-list';
 import { dateRange } from '../../common/dto/list-query';
 import { inList } from '../../common/utils/bounded';
@@ -141,16 +141,9 @@ export class DriverService {
         yardMismatch: mismatch,
         startedAt,
       });
-      // The numbers that came after the release travel with the stop: the trip's papers print them, Part B follows them
-      for (const { stop, held } of checked) {
-        const einvoice = issuedSince(stop.einvoice, held?.einvoice, 'irn');
-        const ewayBill = issuedSince(stop.ewayBill, held?.ewayBill, 'ewbNo');
-        if (!einvoice && !ewayBill) continue;
-        await tx.tripStop.update({
-          where: { id: stop.id },
-          data: { ...(einvoice ? { einvoice: einvoice as Prisma.InputJsonObject } : {}), ...(ewayBill ? { ewayBill: ewayBill as Prisma.InputJsonObject } : {}) },
-        });
-      }
+      // The numbers that came after the release travel with the stop: the invoice number Tally gave (0.2.0 step 4-2), the IRN and
+      // the e-Way Bill. The trip's papers print them, Part B follows them
+      await this.papers.stamp(tx, checked);
       await tx.vehicle.update({
         where: { id: trip.vehicle.id },
         // Its yard stays on record until it parks: the board shows it on the road, and the yard cannot be removed under it
@@ -268,7 +261,7 @@ export class DriverService {
       throw new ConflictException({ error: ERROR_CODES.TRIP_INVALID_STATE, message: `${stop.orderNo} is already ${stop.status}` });
     }
     // A stop added on the road may still wait for a paper (D-N6); a delivery that waited offline goes through when it is there
-    await this.papers.assertPapers([stop], `${stop.orderNo} cannot be delivered yet`);
+    const papered = await this.papers.assertPapers([stop], `${stop.orderNo} cannot be delivered yet`);
 
     if (!this.media.isImageReference(dto.podPhotoUrl)) {
       throw new UnprocessableEntityException({
@@ -300,82 +293,105 @@ export class DriverService {
       });
     }
 
-    const folder = `trip-${stop.trip.tripNumber}`;
-    const podPhotoUrl = await this.media.store(dto.podPhotoUrl, folder, `pod-${stop.orderNo}`, ERROR_CODES.POD_PHOTO_MANDATORY);
-    const stored = await Promise.all(
-      collection.map(async (c, i) =>
-        c.mode === 'CHEQUE'
-          ? { ...c, photoUrl: await this.media.store(c.photoUrl, folder, `cheque-${stop.orderNo}-${i + 1}`, ERROR_CODES.CHEQUE_PHOTO_MANDATORY) }
-          : c,
-      ),
-    );
-
+    // By the trip's id, which GET /logistics/photos checks against the caller's book (0.2.0 F4)
+    const folder = stop.tripId;
+    // The photos first, then one transaction. A store that fails is 503 STORAGE_UNAVAILABLE with nothing recorded (the stop stays
+    // PENDING); photos kept for a delivery that is then not recorded are removed again (12 Dec 2026)
+    const kept: string[] = [];
     const deliveredAt = new Date();
-    await this.prisma.$transaction(async (tx) => {
-      const res = await tx.tripStop.updateMany({
-        where: { id: stop.id, status: 'PENDING' },
-        data: { status: 'DELIVERED', deliveredAt },
-      });
-      if (res.count !== 1) {
-        throw new ConflictException({ error: ERROR_CODES.TRIP_INVALID_STATE, message: `${stop.orderNo} was updated concurrently` });
+    let podPhotoUrl: string;
+    let stored: typeof collection;
+    try {
+      podPhotoUrl = await this.media.store(dto.podPhotoUrl, folder, `pod-${stop.orderNo}`, ERROR_CODES.POD_PHOTO_MANDATORY);
+      kept.push(podPhotoUrl);
+      stored = [];
+      // One at a time, so a failure leaves no write still running behind the clean-up
+      for (const [i, c] of collection.entries()) {
+        if (c.mode !== 'CHEQUE') {
+          stored.push(c);
+          continue;
+        }
+        const photoUrl = await this.media.store(c.photoUrl, folder, `cheque-${stop.orderNo}-${i + 1}`, ERROR_CODES.CHEQUE_PHOTO_MANDATORY);
+        kept.push(photoUrl);
+        stored.push({ ...c, photoUrl });
       }
-      await tx.proofOfDelivery.create({
-        data: {
-          stopId: stop.id,
+    } catch (err) {
+      await this.media.discard(kept);
+      throw err;
+    }
+
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const res = await tx.tripStop.updateMany({
+          where: { id: stop.id, status: 'PENDING' },
+          data: { status: 'DELIVERED', deliveredAt },
+        });
+        if (res.count !== 1) {
+          throw new ConflictException({ error: ERROR_CODES.TRIP_INVALID_STATE, message: `${stop.orderNo} was updated concurrently` });
+        }
+        // A stop added on the road, or one whose number came after the start, takes it now (0.2.0 step 4-2), with its IRN and e-Way Bill
+        await this.papers.stamp(tx, papered);
+        await tx.proofOfDelivery.create({
+          data: {
+            stopId: stop.id,
+            tripId: stop.tripId,
+            orderId,
+            driverId: user.id,
+            receiverName,
+            podPhotoUrl,
+            geo,
+            ...parseGeo(geo),
+            notes,
+            deliveredAt,
+            sourceRequestId: dto.sourceRequestId ?? null,
+            collections: {
+              create: stored.map((c) => ({
+                tripId: stop.tripId,
+                mode: c.mode,
+                amount: dec(c.amount),
+                reference: c.reference ?? null,
+                bankName: c.bankName ?? null,
+                chequeDate: c.chequeDate ? toDbDate(c.chequeDate) : null,
+                photoUrl: c.photoUrl ?? null,
+              })),
+            },
+          },
+        });
+        const cheques = stored
+          .filter((c) => c.mode === 'CHEQUE')
+          .map((c) => `cheque ${c.reference}, ${c.bankName}, dated ${c.chequeDate}`);
+        await this.core.audit(tx, {
+          action: 'DELIVERED',
+          detail: `Received by ${receiverName}; POD photo captured${collected.gt(0) ? `; ${formatInr(collected)} collected` : ''}${cheques.length ? ` (${cheques.join('; ')}; cheque photo captured)` : ''}`,
+          actorId: user.id,
+          companyId: stop.trip.companyId,
           tripId: stop.tripId,
           orderId,
-          driverId: user.id,
+        });
+        // customer-receivables mints the DELIVERY receipt; order-sales marks the order DELIVERED
+        await this.core.publish(tx, KAFKA_EVENTS.DELIVERED, stop.tripId, {
+          tripId: stop.tripId,
+          orderId,
+          deliveredByDriverId: user.id,
           receiverName,
           podPhotoUrl,
-          geo,
-          ...parseGeo(geo),
           notes,
-          deliveredAt,
-          sourceRequestId: dto.sourceRequestId ?? null,
-          collections: {
-            create: stored.map((c) => ({
-              tripId: stop.tripId,
-              mode: c.mode,
-              amount: dec(c.amount),
-              reference: c.reference ?? null,
-              bankName: c.bankName ?? null,
-              chequeDate: c.chequeDate ? toDbDate(c.chequeDate) : null,
-              photoUrl: c.photoUrl ?? null,
-            })),
-          },
-        },
+          geo,
+          deliveredAt: deliveredAt.toISOString(),
+          collection: stored.map((c) => ({
+            mode: c.mode,
+            amount: c.amount,
+            reference: c.reference,
+            bankName: c.bankName,
+            chequeDate: c.chequeDate,
+            photoUrl: c.photoUrl,
+          })),
+        });
       });
-      const cheques = stored
-        .filter((c) => c.mode === 'CHEQUE')
-        .map((c) => `cheque ${c.reference}, ${c.bankName}, dated ${c.chequeDate}`);
-      await this.core.audit(tx, {
-        action: 'DELIVERED',
-        detail: `Received by ${receiverName}; POD photo captured${collected.gt(0) ? `; ${formatInr(collected)} collected` : ''}${cheques.length ? ` (${cheques.join('; ')}; cheque photo captured)` : ''}`,
-        actorId: user.id,
-        companyId: stop.trip.companyId,
-        tripId: stop.tripId,
-        orderId,
-      });
-      // customer-receivables mints the DELIVERY receipt; order-sales marks the order DELIVERED
-      await this.core.publish(tx, KAFKA_EVENTS.DELIVERED, stop.tripId, {
-        tripId: stop.tripId,
-        orderId,
-        deliveredByDriverId: user.id,
-        receiverName,
-        podPhotoUrl,
-        notes,
-        geo,
-        deliveredAt: deliveredAt.toISOString(),
-        collection: stored.map((c) => ({
-          mode: c.mode,
-          amount: c.amount,
-          reference: c.reference,
-          bankName: c.bankName,
-          chequeDate: c.chequeDate,
-          photoUrl: c.photoUrl,
-        })),
-      });
-    });
+    } catch (err) {
+      await this.media.discard(kept);
+      throw err;
+    }
 
     return this.deliveredResult(orderId, deliveredAt, user.id, collected);
   }

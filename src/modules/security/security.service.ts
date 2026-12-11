@@ -9,10 +9,15 @@ import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import { compositeKeyset, isInstant } from '../../common/dto/cursor-query.dto';
 import { inList } from '../../common/utils/bounded';
 import { Actor } from '../dispatch/dispatch.service';
-import { loadingTripCountSql, loadingTripPageSql, TripLoad, tripLoadsSql } from '../trips/open-trips';
+import { loadingCountSql, loadingTripCountSql, loadingTripPageSql, TripLoad, tripLoadsSql } from '../trips/open-trips';
+import { BOARD_TRIPS, boardTrips, withPeople } from '../trips/trip-board';
+import { MAX_STOPS_PER_TRIP } from '../dispatch/dto/dispatch.dto';
+import { COUNT_CAP } from '../../common/dto/bounded-list';
+import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
 import { ERROR_CODES, KAFKA_EVENTS, PRE_RELEASE_STATUSES } from '../../common/constants/business.constants';
 import { dec, toNumber } from '../../common/utils/money.util';
 import { countOf, plural } from '../../common/utils/plural.util';
+import { invoiceText } from '../../common/utils/invoice-number.util';
 
 /**
  * Separation of duties: the load is checked by security, not by the desk that billed it. By name, so the supervisor's
@@ -33,6 +38,7 @@ export class SecurityService {
     private readonly prisma: PrismaService,
     private readonly core: TripCoreService,
     private readonly dutyMoves: DutyMoveGuardService,
+    private readonly staff: StaffReaderService,
   ) {}
 
   private assertLoadCheckHolder(trip: { tripNumber: string; securityId: string | null }, actor: Actor) {
@@ -139,6 +145,23 @@ export class SecurityService {
     );
   }
 
+  /**
+   * The gate's board (A6, 5 Dec 2026): the trips on the bay, loading first, then load-checked, oldest first
+   * (delivery_trips_loading_idx), BOARD_TRIPS at most with truncated past it, each with its stops and their load counts and the
+   * people's names, in one answer. A trip's line checklist stays GET /dispatch/trips/:id.
+   */
+  async loadingBoard(companyId: string) {
+    const keys = await this.prisma.$queryRaw<{ id: string }[]>(loadingTripPageSql(companyId, {}, null, BOARD_TRIPS + 1, 0));
+    const trips = await boardTrips(this.prisma, this.core, keys.slice(0, BOARD_TRIPS).map((k) => k.id), MAX_STOPS_PER_TRIP);
+    return { items: await withPeople(this.staff, trips), truncated: keys.length > BOARD_TRIPS };
+  }
+
+  /** The security phone's badge: the trips of the book loading now, one capped count on delivery_trips_loading_idx. */
+  async loadingCount(companyId: string) {
+    const [{ n }] = await this.prisma.$queryRaw<{ n: number }[]>(loadingCountSql(companyId, COUNT_CAP + 1));
+    return { count: Math.min(n, COUNT_CAP), capped: n > COUNT_CAP };
+  }
+
   /** The stop on a truck, for security. The other company's order reads as not found. */
   private async findStopForGate(orderId: string, companyId: string) {
     const stop = await this.core.findLiveStop(orderId);
@@ -193,10 +216,12 @@ export class SecurityService {
   async flagLine(actor: Actor, orderId: string, companyId: string, dto: FlagLoadLineDto) {
     const stop = await this.findStopForGate(orderId, companyId);
     this.assertLoadCheckHolder(stop.trip, actor);
-    if (stop.invoiceNo) {
+    this.core.assertNotReleasing(stop.trip);
+    // Invoiced is the stop's state (invoicedAt, 0.2.0 piece 13), never its number
+    if (stop.invoicedAt) {
       throw new ConflictException({
         error: ERROR_CODES.ORDER_LOCKED,
-        message: `${stop.orderNo} is already invoiced as ${stop.invoiceNo} (returned to the depot); it can no longer be flagged. Take it off the truck instead if it should not go.`,
+        message: `${stop.orderNo} is already invoiced as ${invoiceText(stop.invoiceNo)} (returned to the depot); it can no longer be flagged. Take it off the truck instead if it should not go.`,
       });
     }
     if (!PRE_RELEASE_STATUSES.includes(stop.trip.status) || stop.status !== 'PENDING') {
@@ -222,12 +247,13 @@ export class SecurityService {
     const reason = `Security: ${what}. ${note}`;
 
     await this.prisma.$transaction(async (tx) => {
+      await this.core.holdNotReleasing(tx, stop.trip);
       await tx.tripStopLine.updateMany({ where: { stopId: stop.id }, data: { loaded: false, loadedBy: null, loadedAt: null } });
       await tx.tripStopLine.update({
         where: { id: line.id },
         data: { flagged: true, flagIssue: issue, flagReason: note, foundQty: dto.foundQty === undefined ? null : dec(dto.foundQty) },
       });
-      await tx.tripStop.update({ where: { id: stop.id }, data: { status: 'RECHECK', statusNote: reason } });
+      await this.core.moveStopFrom(tx, stop, { status: 'RECHECK', statusNote: reason });
       if (stop.trip.status === TripStatus.LOAD_CHECKED) {
         await this.core.moveStatus(tx, stop.trip, TripStatus.LOADING, { loadCheckedAt: null, loadCheckedBy: null });
       }

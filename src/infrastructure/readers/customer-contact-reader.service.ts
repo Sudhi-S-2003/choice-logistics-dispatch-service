@@ -44,7 +44,7 @@ export class CustomerContactReaderService implements OnModuleDestroy {
       this.pool,
       'choice_customer_db',
       `SELECT customer_id, name, phone, address, area, pincode, distance_km, gstin, state_code
-         FROM v_customer_contact WHERE customer_id = ANY($1::text[]) LIMIT $2`,
+         FROM v_customer_contact WHERE customer_id = ANY($1::uuid[]) LIMIT $2`,
       [inList(ids), ids.length],
     );
     return new Map(

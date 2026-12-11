@@ -67,7 +67,8 @@ async function bootstrap() {
   app.useGlobalInterceptors(new TransformInterceptor());
   app.enableShutdownHooks();
 
-  if (process.env.NODE_ENV !== 'production') {
+  // The API description at /docs only when SWAGGER_ENABLED=true (0.2.0 piece 12): off by default, in every environment
+  if (process.env.SWAGGER_ENABLED === 'true') {
     const config = new DocumentBuilder()
       .setTitle('Choice ERP: Logistics & Dispatch Service')
       .setDescription('Dispatch staging, security gate load check, trip release, driver run-sheet, POD & collections, fleet and yard APIs')

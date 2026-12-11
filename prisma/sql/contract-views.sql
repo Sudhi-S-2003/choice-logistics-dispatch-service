@@ -47,7 +47,10 @@ WHERE t.status IN ('LOADING', 'LOAD_CHECKED', 'STAGED', 'OUT_FOR_DELIVERY')
 GROUP BY t."companyId", t.status;
 
 -- Trips as auth-staff-service sees them (duties and the crew board): who is on each, never money.
--- security_id is who holds the load check; null until the first claim or tick.
+-- security_id is who holds the load check; null until the first claim or tick. created_at orders a cut board (Q25).
+-- The vehicle is a LEFT JOIN on its primary key (every trip has one: "vehicleId" is NOT NULL with its foreign key, so the rows
+-- are the same): a reader that does not select vehicle_reg reads delivery_trips alone, as receivables' count of a collector's
+-- trips does, by delivery_trips_companyId_collectorId_idx (Q10).
 CREATE OR REPLACE VIEW v_crew_trips AS
 SELECT
   t.id            AS trip_id,
@@ -60,9 +63,12 @@ SELECT
   t."securityId"  AS security_id,
   t."closedAt"    AS closed_at,
   t."vehicleId"   AS vehicle_id,
-  t."collectorId" AS collector_id
+  t."collectorId" AS collector_id,
+  -- A release is minting its invoices (0.2.0 F10): order-sales refuses a revoke from it meanwhile
+  t."releasingSince" IS NOT NULL AS releasing,
+  t."createdAt"   AS created_at
 FROM delivery_trips t
-JOIN vehicles v ON v.id = t."vehicleId";
+LEFT JOIN vehicles v ON v.id = t."vehicleId";
 
 -- The trips still open, one a vehicle and one a driver at most (consumed by inventory-godown-service: is this vehicle free?, and by
 -- auth-staff-service: is this driver free?, the crew board's open trips). Every column of v_crew_trips, of the same types;
@@ -80,7 +86,9 @@ SELECT
   v."regNumber"   AS vehicle_reg,
   t."securityId"  AS security_id,
   t."closedAt"    AS closed_at,
-  t."collectorId" AS collector_id
+  t."collectorId" AS collector_id,
+  t."releasingSince" IS NOT NULL AS releasing,
+  t."createdAt"   AS created_at
 FROM delivery_trips t
 JOIN vehicles v ON v.id = t."vehicleId"
 WHERE t.status IN ('LOADING', 'LOAD_CHECKED', 'STAGED', 'OUT_FOR_DELIVERY');

@@ -1,4 +1,5 @@
 import { ConflictException, Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { OrderPapers, OrderReaderService } from '../../infrastructure/readers/order-reader.service';
 import { ERROR_CODES } from '../../common/constants/business.constants';
 
@@ -19,6 +20,16 @@ export interface CheckedStop<S extends PaperStop> {
   held?: OrderPapers;
 }
 
+/**
+ * Invoiced by a release of this trip that did not finish (0.2.0 step 5-11b, D2-60): the trip is still at the gate, and the stop's
+ * invoice is younger than the stop (a release writes invoicedAt on the stop it numbers; an order returned to the depot comes onto a
+ * trip with the invoice it had). Such an order keeps its invoice and e-Way Bill, and is no "returned order": its customer has not
+ * had the invoice, and it goes out on its first release.
+ */
+export function invoicedByEarlierAttempt(stop: { invoicedAt: Date | null; createdAt: Date }, tripStatus: string): boolean {
+  return (tripStatus === 'LOADING' || tripStatus === 'LOAD_CHECKED') && !!stop.invoicedAt && stop.invoicedAt.getTime() >= stop.createdAt.getTime();
+}
+
 const PAPER_WORDS: Record<Paper, string> = { INVOICE: 'its invoice number', IRN: 'its IRN', EWAY_BILL: 'its e-Way Bill' };
 const json = (value: unknown) => (value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null);
 
@@ -35,11 +46,19 @@ function lacks(own: unknown, held: unknown, number: 'irn' | 'ewbNo'): boolean {
   return !mine[number] && !since?.[number];
 }
 
-/** The papers a stop has not got. Papers of another invoice of the order never count. */
+/**
+ * The papers a stop has not got. Papers of another invoice of the order never count. The printed invoice is a paper only with its
+ * number, so INVOICE reads the number, not the invoiced state (0.2.0 piece 13). From step 4-2 an invoiced stop may have no number
+ * yet: Tally gives it after the release, compliance tells it (choice.compliance.document_minted) and order-sales stamps it on the
+ * order, so `held` (the order's papers, v_dispatch_orders) brings it here. One invoice per order: the order's number is the stop's.
+ * Until it comes the stop waits here (INVOICE, and the IRN and e-Way Bill it needs, which follow the number); the trip start and the
+ * delivery stamp it on the stop (stampsSince).
+ */
 export function missingPapers(stop: Omit<PaperStop, 'orderId' | 'orderNo'>, held?: OrderPapers): Paper[] {
-  if (!stop.invoiceNo) return ['INVOICE'];
-  const since = held?.invoiceNo === stop.invoiceNo ? held : undefined;
+  const invoiceNo = stop.invoiceNo ?? held?.invoiceNo ?? null;
+  const since = held && held.invoiceNo === invoiceNo ? held : undefined;
   return [
+    ...(invoiceNo ? [] : (['INVOICE'] as const)),
     ...(lacks(stop.einvoice, since?.einvoice, 'irn') ? (['IRN'] as const) : []),
     ...(lacks(stop.ewayBill, since?.ewayBill, 'ewbNo') ? (['EWAY_BILL'] as const) : []),
   ];
@@ -51,6 +70,20 @@ export function issuedSince(own: unknown, held: unknown, number: 'irn' | 'ewbNo'
   const since = json(held);
   if (!mine || mine[number] || !since?.[number]) return null;
   return { ...mine, status: undefined, ...since };
+}
+
+/**
+ * What a checked stop takes from the order now that its papers are there (0.2.0 step 4-2): the invoice number Tally gave after the
+ * release (never over a number the stop holds), and the IRN and e-Way Bill issued since for that invoice. Null: nothing to write.
+ * Written with a compare-and-set on the number (stampStop), so a replay or two starts at once write it once.
+ */
+export function stampsSince(stop: Omit<PaperStop, 'orderId' | 'orderNo'>, held?: OrderPapers): { invoiceNo?: string; einvoice?: Record<string, unknown>; ewayBill?: Record<string, unknown> } | null {
+  const invoiceNo = !stop.invoiceNo && held?.invoiceNo ? held.invoiceNo : undefined;
+  const same = held && held.invoiceNo === (stop.invoiceNo ?? held.invoiceNo);
+  const einvoice = same ? issuedSince(stop.einvoice, held?.einvoice, 'irn') : null;
+  const ewayBill = same ? issuedSince(stop.ewayBill, held?.ewayBill, 'ewbNo') : null;
+  if (!invoiceNo && !einvoice && !ewayBill) return null;
+  return { ...(invoiceNo ? { invoiceNo } : {}), ...(einvoice ? { einvoice } : {}), ...(ewayBill ? { ewayBill } : {}) };
 }
 
 /**
@@ -83,5 +116,25 @@ export class StopPapersService {
       message: `${what}: ${waiting.map((w) => `${w.stop.invoiceNo ?? w.stop.orderNo} waits for ${w.missing.map((p) => PAPER_WORDS[p]).join(' and ')}`).join('; ')}. It can go as soon as they are there; billing sees why on the e-Invoice and e-Way Bill queues.`,
       details: { stops: waiting.map((w) => ({ orderId: w.stop.orderId, orderNo: w.stop.orderNo, invoiceNo: w.stop.invoiceNo, missing: w.missing })) },
     });
+  }
+
+  /**
+   * Writes on each checked stop what came since its release (stampsSince): the invoice number from Tally, the IRN and the e-Way Bill.
+   * In the caller's transaction (the trip start, the delivery). The number only where the stop still has none (compare-and-set), so a
+   * replay or a second start at once writes nothing more, and a stop's own number is never replaced.
+   */
+  async stamp<S extends PaperStop & { id: string }>(tx: Prisma.TransactionClient, checked: CheckedStop<S>[]): Promise<void> {
+    for (const { stop, held } of checked) {
+      const stamp = stampsSince(stop, held);
+      if (!stamp) continue;
+      await tx.tripStop.updateMany({
+        where: { id: stop.id, ...(stamp.invoiceNo ? { invoiceNo: null } : {}) },
+        data: {
+          ...(stamp.invoiceNo ? { invoiceNo: stamp.invoiceNo } : {}),
+          ...(stamp.einvoice ? { einvoice: stamp.einvoice as Prisma.InputJsonObject } : {}),
+          ...(stamp.ewayBill ? { ewayBill: stamp.ewayBill as Prisma.InputJsonObject } : {}),
+        },
+      });
+    }
   }
 }

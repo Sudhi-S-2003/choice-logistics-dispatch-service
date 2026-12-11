@@ -31,20 +31,26 @@ CREATE TYPE "YardKind" AS ENUM ('PARKING', 'STAGING_BAY');
 CREATE TYPE "StopStatus" AS ENUM ('PENDING', 'RECHECK', 'DELIVERED', 'RETURNED_TO_DEPOT', 'REMOVED', 'MOVED');
 
 -- CreateEnum
-CREATE TYPE "VehicleEventType" AS ENUM ('TRIP_ASSIGNED', 'TRIP_STARTED', 'YARD_MISMATCH', 'TRIP_CLOSED', 'RELOCATED', 'TRANSFER_DISPATCHED', 'TRANSFER_RECEIVED', 'ADDED', 'EDITED', 'RETIRED', 'REINSTATED', 'MAINTENANCE_STARTED', 'MAINTENANCE_ENDED');
+CREATE TYPE "VehicleEventType" AS ENUM ('TRIP_ASSIGNED', 'TRIP_STARTED', 'YARD_MISMATCH', 'TRIP_CLOSED', 'RELOCATED', 'TRANSFER_DISPATCHED', 'TRANSFER_RECEIVED', 'ADDED', 'EDITED', 'RETIRED', 'REINSTATED', 'MAINTENANCE_STARTED', 'MAINTENANCE_ENDED', 'MAINTENANCE_CANCELLED');
 
 -- CreateEnum
 CREATE TYPE "OverrideAction" AS ENUM ('ADD_STOP', 'REMOVE_STOP', 'MOVE_STOP', 'RESEQUENCE');
 
+-- CreateEnum
+CREATE TYPE "FailedEventKind" AS ENUM ('REFUSED', 'INVALID', 'FAILED');
+
+-- CreateEnum
+CREATE TYPE "FailedEventStatus" AS ENUM ('PARKED', 'REPLAYED', 'DISMISSED');
+
 -- CreateTable
 CREATE TABLE "vehicles" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "regNumber" TEXT NOT NULL,
     "model" TEXT NOT NULL,
     "payloadCapacity" DECIMAL(10,2) NOT NULL,
     "currentOdometer" DECIMAL(10,2) NOT NULL,
     "status" "VehicleStatus" NOT NULL DEFAULT 'AVAILABLE',
-    "currentYardId" TEXT,
+    "currentYardId" UUID,
     "active" BOOLEAN NOT NULL DEFAULT true,
     "retiredAt" TIMESTAMPTZ(3),
     "retiredReason" TEXT,
@@ -59,8 +65,8 @@ CREATE TABLE "vehicles" (
 
 -- CreateTable
 CREATE TABLE "vehicle_documents" (
-    "id" TEXT NOT NULL,
-    "vehicleId" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "vehicleId" UUID NOT NULL,
     "kind" "VehicleDocumentKind" NOT NULL,
     "number" TEXT NOT NULL,
     "validFrom" DATE,
@@ -78,8 +84,8 @@ CREATE TABLE "vehicle_documents" (
 
 -- CreateTable
 CREATE TABLE "vehicle_maintenance" (
-    "id" TEXT NOT NULL,
-    "vehicleId" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "vehicleId" UUID NOT NULL,
     "reason" TEXT NOT NULL,
     "startedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "startedBy" TEXT NOT NULL,
@@ -91,13 +97,15 @@ CREATE TABLE "vehicle_maintenance" (
     "workshop" TEXT,
     "cost" DECIMAL(12,2),
     "note" TEXT,
+    "cancelledAt" TIMESTAMPTZ(3),
+    "cancelReason" TEXT,
 
     CONSTRAINT "vehicle_maintenance_pkey" PRIMARY KEY ("id")
 );
 
 -- CreateTable
 CREATE TABLE "yards" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "name" TEXT NOT NULL,
     "nameKey" TEXT NOT NULL,
     "kind" "YardKind" NOT NULL DEFAULT 'PARKING',
@@ -112,11 +120,11 @@ CREATE TABLE "yards" (
 
 -- CreateTable
 CREATE TABLE "delivery_trips" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "tripNumber" TEXT NOT NULL,
     "companyId" TEXT NOT NULL DEFAULT 'CTL',
-    "vehicleId" TEXT NOT NULL,
-    "driverId" TEXT NOT NULL,
+    "vehicleId" UUID NOT NULL,
+    "driverId" UUID NOT NULL,
     "routeName" TEXT NOT NULL,
     "startOdometer" DECIMAL(10,2),
     "endOdometer" DECIMAL(10,2),
@@ -127,13 +135,14 @@ CREATE TABLE "delivery_trips" (
     "loadCheckedAt" TIMESTAMPTZ(3),
     "releasedBy" TEXT,
     "releasedAt" TIMESTAMPTZ(3),
-    "securityId" TEXT,
-    "collectorId" TEXT,
-    "stagingBayId" TEXT,
-    "takenFromYardId" TEXT,
-    "recordedYardId" TEXT,
+    "releasingSince" TIMESTAMPTZ(3),
+    "securityId" UUID,
+    "collectorId" UUID,
+    "stagingBayId" UUID,
+    "takenFromYardId" UUID,
+    "recordedYardId" UUID,
     "yardMismatch" BOOLEAN NOT NULL DEFAULT false,
-    "parkedAtYardId" TEXT,
+    "parkedAtYardId" UUID,
     "cashCollected" DECIMAL(12,2),
     "upiCollected" DECIMAL(12,2),
     "chequeCollected" DECIMAL(12,2),
@@ -147,14 +156,14 @@ CREATE TABLE "delivery_trips" (
 
 -- CreateTable
 CREATE TABLE "trip_stops" (
-    "id" TEXT NOT NULL,
-    "tripId" TEXT NOT NULL,
-    "orderId" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "tripId" UUID NOT NULL,
+    "orderId" UUID NOT NULL,
     "priority" INTEGER NOT NULL,
     "extraCharges" DECIMAL(10,2) NOT NULL DEFAULT 0,
     "status" "StopStatus" NOT NULL DEFAULT 'PENDING',
     "orderNo" TEXT NOT NULL,
-    "customerId" TEXT NOT NULL,
+    "customerId" UUID NOT NULL,
     "customerName" TEXT NOT NULL,
     "customerPhone" TEXT,
     "customerAddress" TEXT,
@@ -168,6 +177,7 @@ CREATE TABLE "trip_stops" (
     "channel" TEXT,
     "seriesPrefix" TEXT,
     "invoiceNo" TEXT,
+    "invoicedAt" TIMESTAMPTZ(3),
     "einvoice" JSONB,
     "ewayBill" JSONB,
     "statusNote" TEXT,
@@ -181,9 +191,9 @@ CREATE TABLE "trip_stops" (
 
 -- CreateTable
 CREATE TABLE "trip_stop_lines" (
-    "id" TEXT NOT NULL,
-    "stopId" TEXT NOT NULL,
-    "orderLineId" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "stopId" UUID NOT NULL,
+    "orderLineId" UUID NOT NULL,
     "sku" TEXT NOT NULL,
     "itemName" TEXT NOT NULL,
     "uom" TEXT NOT NULL,
@@ -201,11 +211,11 @@ CREATE TABLE "trip_stop_lines" (
 
 -- CreateTable
 CREATE TABLE "proofs_of_delivery" (
-    "id" TEXT NOT NULL,
-    "stopId" TEXT NOT NULL,
-    "tripId" TEXT NOT NULL,
-    "orderId" TEXT NOT NULL,
-    "driverId" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "stopId" UUID NOT NULL,
+    "tripId" UUID NOT NULL,
+    "orderId" UUID NOT NULL,
+    "driverId" UUID NOT NULL,
     "receiverName" TEXT NOT NULL,
     "podPhotoUrl" TEXT NOT NULL,
     "geo" TEXT,
@@ -215,7 +225,7 @@ CREATE TABLE "proofs_of_delivery" (
     "deliveredAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "podVerifiedAt" TIMESTAMPTZ(3),
     "podVerifiedBy" TEXT,
-    "podDocumentId" TEXT,
+    "podDocumentId" UUID,
     "sourceRequestId" TEXT,
 
     CONSTRAINT "proofs_of_delivery_pkey" PRIMARY KEY ("id")
@@ -223,9 +233,9 @@ CREATE TABLE "proofs_of_delivery" (
 
 -- CreateTable
 CREATE TABLE "delivery_collections" (
-    "id" TEXT NOT NULL,
-    "podId" TEXT NOT NULL,
-    "tripId" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "podId" UUID NOT NULL,
+    "tripId" UUID NOT NULL,
     "mode" TEXT NOT NULL,
     "amount" DECIMAL(12,2) NOT NULL,
     "reference" TEXT,
@@ -238,12 +248,12 @@ CREATE TABLE "delivery_collections" (
 
 -- CreateTable
 CREATE TABLE "vehicle_history" (
-    "id" TEXT NOT NULL,
-    "vehicleId" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "vehicleId" UUID NOT NULL,
     "eventType" "VehicleEventType" NOT NULL,
-    "tripId" TEXT,
-    "fromYardId" TEXT,
-    "toYardId" TEXT,
+    "tripId" UUID,
+    "fromYardId" UUID,
+    "toYardId" UUID,
     "odometer" DECIMAL(10,2),
     "reason" TEXT,
     "byUserId" TEXT NOT NULL,
@@ -254,12 +264,12 @@ CREATE TABLE "vehicle_history" (
 
 -- CreateTable
 CREATE TABLE "trip_override_logs" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
-    "tripId" TEXT NOT NULL,
-    "orderId" TEXT,
+    "tripId" UUID NOT NULL,
+    "orderId" UUID,
     "action" "OverrideAction" NOT NULL,
-    "toTripId" TEXT,
+    "toTripId" UUID,
     "reason" TEXT NOT NULL,
     "byUserId" TEXT NOT NULL,
     "at" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -269,17 +279,17 @@ CREATE TABLE "trip_override_logs" (
 
 -- CreateTable
 CREATE TABLE "trip_audit_logs" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT,
     "action" TEXT NOT NULL,
     "detail" TEXT NOT NULL,
     "actorId" TEXT NOT NULL,
-    "tripId" TEXT,
-    "fromTripId" TEXT,
-    "orderId" TEXT,
-    "vehicleId" TEXT,
-    "yardId" TEXT,
-    "transferId" TEXT,
+    "tripId" UUID,
+    "fromTripId" UUID,
+    "orderId" UUID,
+    "vehicleId" UUID,
+    "yardId" UUID,
+    "transferId" UUID,
     "at" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "trip_audit_logs_pkey" PRIMARY KEY ("id")
@@ -287,16 +297,16 @@ CREATE TABLE "trip_audit_logs" (
 
 -- CreateTable
 CREATE TABLE "vehicle_transfers" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "challanNo" TEXT NOT NULL,
-    "vehicleId" TEXT NOT NULL,
+    "vehicleId" UUID NOT NULL,
     "status" TEXT NOT NULL,
     "route" TEXT,
-    "takenFromYardId" TEXT,
-    "recordedYardId" TEXT,
+    "takenFromYardId" UUID,
+    "recordedYardId" UUID,
     "yardMismatch" BOOLEAN NOT NULL DEFAULT false,
-    "parkedAtYardId" TEXT,
+    "parkedAtYardId" UUID,
     "createdBy" TEXT NOT NULL,
     "receivedBy" TEXT,
     "dispatchedAt" TIMESTAMPTZ(3) NOT NULL,
@@ -316,7 +326,7 @@ CREATE TABLE "document_sequences" (
 
 -- CreateTable
 CREATE TABLE "outbox_events" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "seq" BIGSERIAL NOT NULL,
     "topic" TEXT NOT NULL,
     "key" TEXT NOT NULL,
@@ -330,6 +340,66 @@ CREATE TABLE "outbox_events" (
     "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "outbox_events_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "failed_events" (
+    "id" UUID NOT NULL,
+    "groupId" TEXT NOT NULL,
+    "topic" TEXT NOT NULL,
+    "partition" INTEGER NOT NULL,
+    "kafkaOffset" TEXT NOT NULL,
+    "key" TEXT,
+    "headers" JSONB NOT NULL DEFAULT '{}',
+    "payload" TEXT,
+    "kind" "FailedEventKind" NOT NULL,
+    "errorCode" TEXT,
+    "error" TEXT NOT NULL,
+    "attempts" INTEGER NOT NULL DEFAULT 0,
+    "status" "FailedEventStatus" NOT NULL DEFAULT 'PARKED',
+    "parkedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "resolvedAt" TIMESTAMPTZ(3),
+    "resolvedBy" TEXT,
+    "note" TEXT,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "failed_events_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "settings_snapshot" (
+    "companyId" TEXT NOT NULL,
+    "settings" JSONB,
+    "version" INTEGER NOT NULL DEFAULT 0,
+    "checksum" TEXT,
+    "fetchedAt" TIMESTAMPTZ(3),
+    "verifiedAt" TIMESTAMPTZ(3),
+    "knownVersion" INTEGER NOT NULL DEFAULT 0,
+    "problem" TEXT,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "settings_snapshot_pkey" PRIMARY KEY ("companyId")
+);
+
+-- CreateTable
+CREATE TABLE "settings_refresh_runs" (
+    "minute" TIMESTAMPTZ(3) NOT NULL,
+    "ranBy" TEXT NOT NULL,
+    "startedAt" TIMESTAMPTZ(3) NOT NULL,
+    "finishedAt" TIMESTAMPTZ(3),
+    "outcome" TEXT,
+
+    CONSTRAINT "settings_refresh_runs_pkey" PRIMARY KEY ("minute")
+);
+
+-- CreateTable
+CREATE TABLE "settings_alerts" (
+    "alert" TEXT NOT NULL,
+    "companyId" TEXT NOT NULL,
+    "raisedAt" TIMESTAMPTZ(3) NOT NULL,
+    "detail" TEXT NOT NULL,
+
+    CONSTRAINT "settings_alerts_pkey" PRIMARY KEY ("alert","companyId")
 );
 
 -- CreateIndex
@@ -396,6 +466,9 @@ CREATE INDEX "delivery_trips_companyId_vehicleId_createdAt_id_idx" ON "delivery_
 CREATE INDEX "delivery_trips_companyId_driverId_status_idx" ON "delivery_trips"("companyId", "driverId", "status");
 
 -- CreateIndex
+CREATE INDEX "delivery_trips_companyId_collectorId_idx" ON "delivery_trips"("companyId", "collectorId");
+
+-- CreateIndex
 CREATE INDEX "delivery_trips_driverId_createdAt_id_idx" ON "delivery_trips"("driverId", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
@@ -411,9 +484,6 @@ CREATE INDEX "delivery_trips_vehicleId_status_idx" ON "delivery_trips"("vehicleI
 CREATE INDEX "delivery_trips_vehicleId_startedAt_id_idx" ON "delivery_trips"("vehicleId", "startedAt" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "delivery_trips_yardMismatch_idx" ON "delivery_trips"("yardMismatch");
-
--- CreateIndex
 CREATE INDEX "delivery_trips_stagingBayId_status_idx" ON "delivery_trips"("stagingBayId", "status");
 
 -- CreateIndex
@@ -427,6 +497,9 @@ CREATE INDEX "trip_stops_orderId_status_idx" ON "trip_stops"("orderId", "status"
 
 -- CreateIndex
 CREATE UNIQUE INDEX "trip_stops_tripId_orderId_key" ON "trip_stops"("tripId", "orderId");
+-- One open stop per order across every trip (0.2.0 F16): two assignments at once, or an add or move racing another, cannot put
+-- one order on two trucks; the stop leaving (MOVED, REMOVED, RETURNED_TO_DEPOT) or delivered frees it
+CREATE UNIQUE INDEX "trip_stops_one_open_per_order" ON "trip_stops"("orderId") WHERE "status" IN ('PENDING', 'RECHECK');
 
 -- CreateIndex
 CREATE INDEX "trip_stop_lines_orderLineId_idx" ON "trip_stop_lines"("orderLineId");
@@ -471,16 +544,16 @@ CREATE INDEX "trip_override_logs_tripId_at_idx" ON "trip_override_logs"("tripId"
 CREATE INDEX "trip_override_logs_companyId_at_id_idx" ON "trip_override_logs"("companyId", "at", "id");
 
 -- CreateIndex
-CREATE INDEX "trip_audit_logs_companyId_at_idx" ON "trip_audit_logs"("companyId", "at" DESC);
+CREATE INDEX "trip_audit_logs_companyId_at_id_idx" ON "trip_audit_logs"("companyId", "at" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE INDEX "trip_audit_logs_at_id_idx" ON "trip_audit_logs"("at", "id");
 
 -- CreateIndex
-CREATE INDEX "trip_audit_logs_tripId_at_idx" ON "trip_audit_logs"("tripId", "at");
+CREATE INDEX "trip_audit_logs_tripId_at_id_idx" ON "trip_audit_logs"("tripId", "at" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "trip_audit_logs_orderId_at_idx" ON "trip_audit_logs"("orderId", "at");
+CREATE INDEX "trip_audit_logs_orderId_at_id_idx" ON "trip_audit_logs"("orderId", "at" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE INDEX "trip_audit_logs_action_at_idx" ON "trip_audit_logs"("action", "at" DESC);
@@ -492,9 +565,6 @@ CREATE INDEX "vehicle_transfers_vehicleId_status_idx" ON "vehicle_transfers"("ve
 CREATE INDEX "vehicle_transfers_vehicleId_dispatchedAt_id_idx" ON "vehicle_transfers"("vehicleId", "dispatchedAt" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "vehicle_transfers_yardMismatch_idx" ON "vehicle_transfers"("yardMismatch");
-
--- CreateIndex
 CREATE UNIQUE INDEX "outbox_events_seq_key" ON "outbox_events"("seq");
 
 -- CreateIndex
@@ -502,6 +572,15 @@ CREATE INDEX "outbox_events_publishedAt_nextAttemptAt_idx" ON "outbox_events"("p
 
 -- CreateIndex
 CREATE INDEX "outbox_events_topic_key_seq_idx" ON "outbox_events"("topic", "key", "seq");
+
+-- CreateIndex
+CREATE INDEX "failed_events_status_parkedAt_id_idx" ON "failed_events"("status", "parkedAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "failed_events_groupId_topic_status_idx" ON "failed_events"("groupId", "topic", "status");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "failed_events_groupId_topic_partition_kafkaOffset_key" ON "failed_events"("groupId", "topic", "partition", "kafkaOffset");
 
 -- AddForeignKey
 ALTER TABLE "vehicles" ADD CONSTRAINT "vehicles_currentYardId_fkey" FOREIGN KEY ("currentYardId") REFERENCES "yards"("id") ON DELETE SET NULL ON UPDATE CASCADE;
@@ -568,6 +647,10 @@ CREATE INDEX "delivery_trips_open_idx" ON "delivery_trips" ("companyId", "create
 CREATE INDEX "delivery_trips_loading_idx" ON "delivery_trips" ("companyId", "status", "createdAt", "id") WHERE status IN ('LOADING', 'LOAD_CHECKED');
 -- The transfers on the road, one a vehicle at most (the assign dialog).
 CREATE INDEX "vehicle_transfers_open_idx" ON "vehicle_transfers" ("dispatchedAt" DESC, "id" DESC) WHERE status = 'IN_TRANSIT';
+-- The journeys taken from a yard other than the one on record, a few among every journey ever: the board counts them (FleetService.board,
+-- WHERE "yardMismatch" written as here). 0.2.0 step 5-15: in place of a whole index of the boolean column, every journey in it.
+CREATE INDEX "delivery_trips_yard_mismatch_idx" ON "delivery_trips" ("id") WHERE "yardMismatch";
+CREATE INDEX "vehicle_transfers_yard_mismatch_idx" ON "vehicle_transfers" ("id") WHERE "yardMismatch";
 
 -- P9: the database's own zone is UTC, so now() and any cast are predictable; the code never relies on it, and every
 -- conversion names its zone. It needs the database owner, which the migration role is.

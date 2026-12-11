@@ -5,12 +5,17 @@
  */
 
 export const PERMISSIONS = {
+  // Parked Kafka events (0.2.0 F8, N1): read with the settings' view, replayed or dismissed with their manage
+  PARKED_EVENTS_VIEW: 'admin:settings:view',
+  PARKED_EVENTS_MANAGE: 'admin:settings:manage',
   MANIFEST_ASSIGN: 'dispatch:manifest_assign',
   TRIP_OVERRIDE: 'dispatch:trip_override',
   GATE_CHECK: 'dispatch:gate_check',
   TRIP_RELEASE: 'dispatch:trip_release',
   TRIP_READ: 'trip:read',
   DRIVER_RUN_VIEW: 'trip:driver_run_view',
+  // Who drives (0.2.0 D2-31b): held by DRIVER only. A helper sees the run sheet (DRIVER_RUN_VIEW) and is never a trip's driver
+  DRIVE: 'trip:drive',
   ODOMETER_LOG: 'trip:odometer_log',
   POD_UPLOAD: 'delivery:pod_upload',
   CHEQUE_PHOTO_UPLOAD: 'delivery:cheque_photo_upload',

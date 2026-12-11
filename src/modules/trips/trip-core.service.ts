@@ -16,7 +16,7 @@ import { inChunks, inList } from '../../common/utils/bounded';
 import { calendarYear } from '../../common/utils/business-dates';
 import { fromDbDate } from '../../common/utils/date.util';
 import { toNumber } from '../../common/utils/money.util';
-import { missingPapers, Paper } from './stop-papers.service';
+import { invoicedByEarlierAttempt, missingPapers, Paper } from './stop-papers.service';
 
 type Tx = Prisma.TransactionClient;
 
@@ -83,6 +83,84 @@ export class TripCoreService {
     return trip;
   }
 
+  /**
+   * A stop's status changed by this step, from the status it was read in (0.2.0 F13): a delivery, a move or a removal since wins
+   * and this step is refused, never written over it.
+   */
+  async moveStopFrom(tx: Tx, stop: { id: string; status: string; orderNo: string }, data: Prisma.TripStopUpdateManyMutationInput) {
+    const res = await tx.tripStop.updateMany({ where: { id: stop.id, status: stop.status as Prisma.EnumStopStatusFilter['equals'] }, data });
+    if (res.count !== 1) {
+      throw new ConflictException({
+        error: ERROR_CODES.TRIP_INVALID_STATE,
+        message: `${stop.orderNo} changed while this was being done (delivered, moved or taken off); reload and try again.`,
+      });
+    }
+  }
+
+  /**
+   * One open stop per order across every trip (0.2.0 F16): the unique index trip_stops_one_open_per_order refuses a second, so a
+   * write that put an order on a second truck at the same moment as another is answered ORDER_ALREADY_ON_TRIP, as the check
+   * before it would have answered.
+   */
+  static isOrderOnAnotherTrip(err: unknown): boolean {
+    if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== 'P2002') return false;
+    const target = err.meta?.target;
+    return String(target).includes('one_open_per_order') || (Array.isArray(target) && target.length === 1 && target[0] === 'orderId');
+  }
+
+  /** A trip whose release is minting its invoices takes no change to its stops (0.2.0 F10): 409 TRIP_RELEASING. */
+  assertNotReleasing(trip: { tripNumber: string; releasingSince: Date | null }) {
+    if (trip.releasingSince) {
+      throw new ConflictException({
+        error: ERROR_CODES.TRIP_RELEASING,
+        message: `${trip.tripNumber} is being released: its invoices are being issued. Try again in a moment.`,
+      });
+    }
+  }
+
+  /**
+   * The same inside a transaction that changes the trip or its stops, under the trip's row lock: a release that claimed the trip
+   * first wins, and one that comes after waits for this transaction (the release's claim is an update of the same row). Every caller
+   * changes a trip still at the gate, so the trip must still be there: one released since it was read (the release finished between
+   * the read and this transaction) is refused 409 TRIP_INVALID_STATE, never changed as if it were loading (0.2.0 step 5-11b: a
+   * revoke read before the release, applied after it, took the stop off a released truck; tried again, it brings it back to the depot).
+   */
+  async holdNotReleasing(tx: Tx, trip: { id: string; tripNumber: string }) {
+    const held = await tx.deliveryTrip.updateMany({ where: { id: trip.id, releasingSince: null, status: { in: PRE_RELEASE_STATUSES } }, data: { updatedAt: new Date() } });
+    if (held.count === 1) return;
+    const now = await tx.deliveryTrip.findUnique({ where: { id: trip.id }, select: { releasingSince: true } });
+    this.assertNotReleasing({ tripNumber: trip.tripNumber, releasingSince: now?.releasingSince ?? null });
+    throw new ConflictException({ error: ERROR_CODES.TRIP_INVALID_STATE, message: `${trip.tripNumber} was released or changed meanwhile; reload it and try again.` });
+  }
+
+  /**
+   * Room on a trip for one more stop (A6): 409 TRIP_FULL when it already carries `max` live stops (MAX_STOPS_PER_TRIP, the most a
+   * trip is made with, and what the boards show of one). In a transaction the trip's row is locked first, so two stops added or
+   * moved at once cannot both take its last place; without one it is the early check, before an invoice is minted.
+   */
+  async assertRoomForStop(trip: { id: string; tripNumber: string }, max: number, tx?: Tx) {
+    if (tx) await tx.$queryRaw`SELECT id FROM delivery_trips WHERE id = ${trip.id}::uuid LIMIT 1 FOR NO KEY UPDATE`;
+    const live = await (tx ?? this.prisma).tripStop.count({ where: { tripId: trip.id, status: { in: LIVE_STOP_STATUSES } }, orderBy: { tripId: 'asc' }, take: max });
+    if (live >= max) {
+      throw new ConflictException({
+        error: ERROR_CODES.TRIP_FULL,
+        message: `${trip.tripNumber} already has ${max} stops, the most one trip takes; put this order on another trip.`,
+        details: { maxStops: max },
+      });
+    }
+  }
+
+  /** For a transaction's catch: the second open stop of an order becomes ORDER_ALREADY_ON_TRIP; anything else is rethrown. */
+  static rethrowOrderOnAnotherTrip(err: unknown): never {
+    if (TripCoreService.isOrderOnAnotherTrip(err)) {
+      throw new ConflictException({
+        error: ERROR_CODES.ORDER_ALREADY_ON_TRIP,
+        message: 'One of these orders was put on another trip at the same moment; reload and choose again.',
+      });
+    }
+    throw err;
+  }
+
   assertStopInCompany(stop: { orderId: string; trip: { companyId: string } }, companyId: string) {
     if (stop.trip.companyId !== companyId) {
       throw new NotFoundException({ error: ERROR_CODES.STOP_NOT_FOUND, message: `Order ${stop.orderId} is not on any active trip` });
@@ -135,7 +213,7 @@ export class TripCoreService {
   async assertFree(tx: Tx, vehicle: { id: string; regNumber: string } | null, driver: { id: string; name: string } | null, exceptTripId?: string) {
     const except = exceptTripId ? { id: { not: exceptTripId } } : {};
     if (vehicle) {
-      await tx.$queryRaw`SELECT id FROM vehicles WHERE id = ${vehicle.id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM vehicles WHERE id = ${vehicle.id}::uuid FOR UPDATE`;
       const onTrip = await tx.deliveryTrip.findFirst({ where: { vehicleId: vehicle.id, status: { in: ACTIVE_TRIP_STATUSES }, ...except }, select: { tripNumber: true } });
       if (onTrip) {
         throw new ConflictException({ error: ERROR_CODES.VEHICLE_BUSY, message: `${vehicle.regNumber} is already on an open trip (${onTrip.tripNumber}).` });
@@ -159,7 +237,7 @@ export class TripCoreService {
    * its removal, or a change of its kind, waits; one that came first is seen here (null).
    */
   async holdYard(tx: Tx, id: string, kind: YardKind): Promise<{ id: string; name: string } | null> {
-    const [yard] = await tx.$queryRaw<{ id: string; name: string }[]>`SELECT id, name FROM yards WHERE id = ${id} AND active AND kind::text = ${kind} FOR SHARE`;
+    const [yard] = await tx.$queryRaw<{ id: string; name: string }[]>`SELECT id, name FROM yards WHERE id = ${id}::uuid AND active AND kind::text = ${kind} FOR SHARE`;
     return yard ?? null;
   }
 
@@ -287,7 +365,7 @@ export class TripCoreService {
     };
   }
 
-  toStopView(s: StopDetail) {
+  toStopView(s: StopDetail, tripStatus = '') {
     const loaded = s.lines.filter((l) => l.loaded).length;
     return {
       stopId: s.id,
@@ -312,11 +390,15 @@ export class TripCoreService {
       collectable: toNumber(s.collectable),
       channel: s.channel,
       invoiceNo: s.invoiceNo,
+      // The stop's invoiced state (0.2.0 piece 13), with invoiceNo; what the screens and the papers look-ups test, never the number
+      invoicedAt: s.invoicedAt?.toISOString() ?? null,
       irn: (s.einvoice as { irn?: string } | null)?.irn ?? null,
       ewbNo: (s.ewayBill as { ewbNo?: string } | null)?.ewbNo ?? null,
       // What the stop still waits for before it may travel (INVOICE, IRN, EWAY_BILL); empty when it has its papers
       papersMissing: missingPapers(s) as Paper[],
       loadProgress: { loaded, total: s.lines.length },
+      // Invoiced by a release of this trip that did not finish (0.2.0 step 5-11b): keeps its invoice, and is no returned order
+      invoicedByEarlierAttempt: invoicedByEarlierAttempt(s, tripStatus),
       lines: s.lines.map((l) => ({
         lineId: l.orderLineId,
         sku: l.sku,
@@ -419,7 +501,7 @@ export class TripCoreService {
         upi: t.upiCollected === null ? null : toNumber(t.upiCollected),
         cheque: t.chequeCollected === null ? null : toNumber(t.chequeCollected),
       },
-      stops: t.stops.map((s) => this.toStopView(s)),
+      stops: t.stops.map((s) => this.toStopView(s, t.status)),
       startedAt: t.startedAt?.toISOString() ?? null,
       closedAt: t.closedAt?.toISOString() ?? null,
       createdAt: t.createdAt.toISOString(),

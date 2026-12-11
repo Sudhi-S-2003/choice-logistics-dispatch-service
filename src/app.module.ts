@@ -15,6 +15,7 @@ import { DriverModule } from './modules/driver/driver.module';
 import { FleetModule } from './modules/fleet/fleet.module';
 import { DocumentsModule } from './modules/documents/documents.module';
 import { HealthModule } from './modules/health/health.module';
+import { ExitAfterShutdown } from './infrastructure/shutdown/exit-after-shutdown.service';
 
 @Module({
   imports: [
@@ -35,5 +36,7 @@ import { HealthModule } from './modules/health/health.module';
     DocumentsModule,
     HealthModule,
   ],
+  // Ends the process once shutdown has run, if a library still holds it open (0.2.0 piece 11a)
+  providers: [ExitAfterShutdown],
 })
 export class AppModule {}

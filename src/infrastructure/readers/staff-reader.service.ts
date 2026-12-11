@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { inChunks } from '../../common/utils/bounded';
 import { createReadPool, Pool, readQuery } from './pg-reader';
+import { isUuid } from '../../common/utils/uuidv7.util';
 
 export interface StaffMember {
   id: string;
@@ -52,17 +53,28 @@ export class StaffReaderService implements OnModuleDestroy {
   }
 
   async findPeople(ids: string[]): Promise<Map<string, StaffMember>> {
-    const unique = [...new Set(ids.filter(Boolean))];
+    const unique = [...new Set(ids.filter(isUuid))];
     if (unique.length === 0) return new Map();
     const rows = await inChunks(unique, (run) =>
-      readQuery<any>(this.pool, 'choice_auth_db', `SELECT ${COLUMNS} FROM v_staff_directory WHERE user_id = ANY($1::text[]) LIMIT $2`, [run, run.length]),
+      readQuery<any>(this.pool, 'choice_auth_db', `SELECT ${COLUMNS} FROM v_staff_directory WHERE user_id = ANY($1::uuid[]) LIMIT $2`, [run, run.length]),
     );
     return new Map(rows.map((r) => [r.user_id, toMember(r)]));
   }
 
-  /** Active staff, for the assign dialog. Staff are shared between the companies. */
-  async activeStaff(): Promise<StaffMember[]> {
-    const rows = await readQuery<any>(this.pool, 'choice_auth_db', `SELECT ${COLUMNS} FROM v_staff_directory WHERE is_active ORDER BY name, user_id LIMIT 500`, []);
+  /**
+   * Active staff whose permissions hold every one of `all`, any of `any` (when given) and none of `none`, filtered in SQL, by name,
+   * `limit` at most (the caller reads one more than it shows, to say when it is cut: Q25). For the assign dialog's drivers and
+   * collectors. Staff are shared between the companies.
+   */
+  async activeHolding(filter: { all?: string[]; any?: string[]; none?: string[] }, limit: number): Promise<StaffMember[]> {
+    const rows = await readQuery<any>(
+      this.pool,
+      'choice_auth_db',
+      `SELECT ${COLUMNS} FROM v_staff_directory
+        WHERE is_active AND permissions @> $1::text[] AND ($2::text[] IS NULL OR permissions && $2::text[]) AND NOT (permissions && $3::text[])
+        ORDER BY name, user_id LIMIT $4`,
+      [filter.all ?? [], filter.any ?? null, filter.none ?? [], limit],
+    );
     return rows.map(toMember);
   }
 

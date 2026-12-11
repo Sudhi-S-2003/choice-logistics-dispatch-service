@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { OrderReaderService, DispatchOrder, DispatchOrderLine } from '../../infrastructure/readers/order-reader.service';
 import { CustomerContactReaderService } from '../../infrastructure/readers/customer-contact-reader.service';
 import { ASSIGNABLE_ORDER_STATUSES, ERROR_CODES } from '../../common/constants/business.constants';
-import { dec, ZERO } from '../../common/utils/money.util';
+import { dec, freightWithGst, ZERO } from '../../common/utils/money.util';
 import { TripCoreService } from './trip-core.service';
 
 export interface StopRequest {
@@ -84,8 +84,9 @@ export class StopAssemblerService {
     return requests.map((r) => {
       const order = orders.get(r.orderId)!;
       const contact = contacts.get(order.customerId);
-      // An order already invoiced keeps its totals, its freight among them, whatever the new trip's form says
-      const charges = order.invoiceNo ? order.extraCharges : order.extraCharges.plus(dec(r.extraCharges ?? 0));
+      // An order already invoiced (invoicedAt, the state, 0.2.0 piece 13) keeps its totals, its freight among them, whatever the new
+      // trip's form says
+      const charges = order.invoicedAt ? order.extraCharges : order.extraCharges.plus(dec(r.extraCharges ?? 0));
       return {
         order,
         data: {
@@ -97,16 +98,20 @@ export class StopAssemblerService {
           customerId: order.customerId,
           customerName: order.customerName,
           customerPhone: contact?.phone ?? null,
-          customerAddress: contact?.address ?? null,
+          // The bill's Ship to when it has one (0.2.0 D2-52, D8): the truck takes the goods there, not to the ledger address
+          customerAddress: order.shipTo ?? contact?.address ?? null,
           customerGstin: order.customerGstin ?? contact?.gstin ?? null,
           customerStateCode: order.placeOfSupply ?? contact?.stateCode ?? null,
-          distanceKm: contact?.distanceKm ?? null,
+          // The customer's distance is to its own address: with a Ship to it is not known (null), and the e-Way Bill portal works it
+          // out from the pincodes (D6)
+          distanceKm: order.shipTo ? null : (contact?.distanceKm ?? null),
           paymentMode: order.paymentMode ?? 'CREDIT',
           isInterState: order.isInterState,
           channel: order.channel,
           seriesPrefix: order.seriesPrefix,
           // A returned-to-depot order keeps its invoice, IRN and e-Way Bill on the next trip
           invoiceNo: order.invoiceNo,
+          invoicedAt: order.invoicedAt,
           einvoice: (order.einvoice as Prisma.InputJsonValue) ?? Prisma.JsonNull,
           ewayBill: (order.ewayBill as Prisma.InputJsonValue) ?? Prisma.JsonNull,
           lines: { create: this.checklist(lines.filter((l) => l.orderId === order.orderId)) },
@@ -139,12 +144,17 @@ export class StopAssemblerService {
   /**
    * A stop's money with these charges (freight). The invoice rounds its whole value to the rupee, freight included, so the total is
    * rounded again here by compliance's rule (its invoice-totals.ts, which decides). grandTotal is kept without the charges:
-   * grandTotal + extraCharges is the invoice's value everywhere. A COD stop collects what is left of it; a credit one nothing.
+   * grandTotal + extraCharges is the invoice's value everywhere. Freight is taxed at 18% (0.2.0 D2-52), so its GST is inside
+   * grandTotal. A COD stop collects what is left of it; a credit one nothing.
    */
   private figures(order: DispatchOrder, charges: Prisma.Decimal) {
     const value = charges.equals(order.extraCharges)
       ? order.grandTotal
-      : order.grandTotal.minus(order.roundOff).minus(order.extraCharges).plus(charges).toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
+      : order.grandTotal
+          .minus(order.roundOff)
+          .minus(freightWithGst(order.extraCharges, order.isInterState))
+          .plus(freightWithGst(charges, order.isInterState))
+          .toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
     const due = value.minus(order.amountReceived);
     return { grandTotal: value.minus(charges), collectable: order.paymentMode === 'CREDIT' || due.lte(0) ? ZERO : due };
   }

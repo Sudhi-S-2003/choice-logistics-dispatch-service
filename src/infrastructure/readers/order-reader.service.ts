@@ -14,6 +14,8 @@ export interface DispatchOrder {
   channel: string | null;
   seriesPrefix: string | null;
   invoiceNo: string | null;
+  // The order's invoiced state (0.2.0 piece 13), set with invoiceNo: what "invoiced" means, never the number
+  invoicedAt: Date | null;
   customerId: string;
   customerName: string;
   customerGstin: string | null;
@@ -34,6 +36,8 @@ export interface DispatchOrder {
   ewayBill: unknown;
   lineCount: number;
   createdAt: Date;
+  // The Ship to in one line (0.2.0 D2-52): name, address, city and pincode; null without one
+  shipTo?: string | null;
 }
 
 export interface DispatchOrderLine {
@@ -82,8 +86,8 @@ const ORDER_SORT_COLUMNS: Record<OrderPageFilter['sortBy'], { column: string; ty
 };
 
 // priority_key is order-sales' enum OrderPriority, and PostgreSQL sorts an enum by its declared order, not its text: URGENT is the
-// first declared, so urgent orders come first, and a priority added after it sorts where it is declared (test/paging-exercise.ts
-// holds both). Then the soonest wanted; an order with no date is after every date
+// first declared, so urgent orders come first, and a priority added after it sorts where it is declared (test/index-plans-db.ts
+// checks both). Then the soonest wanted; an order with no date is after every date
 const RANK = 'priority_key';
 const PRIORITIES = ['URGENT', 'STANDARD'];
 const WANTED = `COALESCE(wanted_by, 'infinity'::date)`;
@@ -98,7 +102,7 @@ export function orderPosition(o: DispatchOrder, sortBy: OrderPageFilter['sortBy'
 const ORDER_COLUMNS = `order_id, order_no, invoice_no, customer_id, customer_name, customer_gstin, place_of_supply,
   is_inter_state, status, priority, delivery_required, delivery_trip_id, payment_mode, grand_total,
   amount_received, wanted_by, einvoice, eway_bill, line_count, created_at, company_id, channel, series_prefix,
-  extra_charges, round_off`;
+  extra_charges, round_off, ship_to_name, ship_to_address, ship_to_city, ship_to_pincode, invoiced_at`;
 
 /**
  * Reads order-sales-service data through its contract views v_dispatch_orders / v_dispatch_order_lines.
@@ -126,7 +130,7 @@ export class OrderReaderService implements OnModuleDestroy {
     const rows = await readQuery<any>(
       this.pool,
       'choice_order_db',
-      `SELECT ${ORDER_COLUMNS} FROM v_dispatch_orders WHERE order_id = ANY($1::text[]) LIMIT $2`,
+      `SELECT ${ORDER_COLUMNS} FROM v_dispatch_orders WHERE order_id = ANY($1::uuid[]) LIMIT $2`,
       [inList(orderIds), orderIds.length],
     );
     return new Map(rows.map((r) => [r.order_id, this.toOrder(r)]));
@@ -235,7 +239,7 @@ export class OrderReaderService implements OnModuleDestroy {
         this.pool,
         'choice_order_db',
         `SELECT order_id, invoice_no, einvoice->>'irn' AS irn, eway_bill->>'ewbNo' AS ewb_no
-           FROM v_dispatch_orders WHERE order_id = ANY($1::text[]) LIMIT $2`,
+           FROM v_dispatch_orders WHERE order_id = ANY($1::uuid[]) LIMIT $2`,
         [inList(unique), unique.length],
       );
       return new Map(rows.map((r) => [r.order_id, { invoiceNo: r.invoice_no, irn: r.irn || null, ewbNo: r.ewb_no || null }]));
@@ -251,7 +255,7 @@ export class OrderReaderService implements OnModuleDestroy {
     const rows = await readQuery<{ order_id: string; invoice_no: string | null; einvoice: unknown; eway_bill: unknown }>(
       this.pool,
       'choice_order_db',
-      'SELECT order_id, invoice_no, einvoice, eway_bill FROM v_dispatch_orders WHERE order_id = ANY($1::text[]) LIMIT $2',
+      'SELECT order_id, invoice_no, einvoice, eway_bill FROM v_dispatch_orders WHERE order_id = ANY($1::uuid[]) LIMIT $2',
       [inList(unique), unique.length],
     );
     return new Map(rows.map((r) => [r.order_id, { invoiceNo: r.invoice_no, einvoice: r.einvoice, ewayBill: r.eway_bill }]));
@@ -263,7 +267,7 @@ export class OrderReaderService implements OnModuleDestroy {
       this.pool,
       'choice_order_db',
       `SELECT line_id, order_id, sku, item_name, uom, godown_id, requested_qty, verified_qty
-         FROM v_dispatch_order_lines WHERE order_id = ANY($1::text[]) ORDER BY order_id, sku LIMIT ${MAX_LINES_READ}`,
+         FROM v_dispatch_order_lines WHERE order_id = ANY($1::uuid[]) ORDER BY order_id, sku LIMIT ${MAX_LINES_READ}`,
       [inList(orderIds)],
     );
     return rows.map((r) => ({
@@ -286,6 +290,7 @@ export class OrderReaderService implements OnModuleDestroy {
       channel: r.channel,
       seriesPrefix: r.series_prefix,
       invoiceNo: r.invoice_no,
+      invoicedAt: r.invoiced_at ?? null,
       customerId: r.customer_id,
       customerName: r.customer_name,
       customerGstin: r.customer_gstin,
@@ -306,6 +311,8 @@ export class OrderReaderService implements OnModuleDestroy {
       ewayBill: r.eway_bill,
       lineCount: Number(r.line_count),
       createdAt: r.created_at,
+      // The bill's Ship to (0.2.0 D2-52, D8): where the truck takes the goods, null without one
+      shipTo: r.ship_to_name ? `${r.ship_to_name}, ${r.ship_to_address ?? ''}, ${r.ship_to_city ?? ''} ${r.ship_to_pincode ?? ''}`.trim() : null,
     };
   }
 }

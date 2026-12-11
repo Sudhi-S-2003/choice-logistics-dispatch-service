@@ -15,6 +15,7 @@ import {
   UpdateVehicleDto,
   VehicleReasonDto,
   StartMaintenanceDto,
+  CorrectMaintenanceDto,
   EndMaintenanceDto,
   VehicleDocumentDto,
   UpdateVehicleDocumentDto,
@@ -96,6 +97,30 @@ export class FleetController {
   @RequirePermissions(PERMISSIONS.VEHICLE_MANAGE)
   async endMaintenance(@CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() dto: EndMaintenanceDto) {
     return this.vehicles.endMaintenance(actorOf(user), id, dto);
+  }
+
+  // An open stay: correct the work, the workshop and the expected return, or cancel it (entered by mistake) with a reason
+  @Put('vehicles/:id/maintenance/:stayId')
+  @RequirePermissions(PERMISSIONS.VEHICLE_MANAGE)
+  async correctMaintenance(
+    @CurrentUser() user: RequestUser,
+    @Param('id', SafeIdPipe) id: string,
+    @Param('stayId', SafeIdPipe) stayId: string,
+    @Body() dto: CorrectMaintenanceDto,
+  ) {
+    return this.vehicles.correctMaintenance(actorOf(user), id, stayId, dto);
+  }
+
+  @Post('vehicles/:id/maintenance/:stayId/cancel')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.VEHICLE_MANAGE)
+  async cancelMaintenance(
+    @CurrentUser() user: RequestUser,
+    @Param('id', SafeIdPipe) id: string,
+    @Param('stayId', SafeIdPipe) stayId: string,
+    @Body() dto: VehicleReasonDto,
+  ) {
+    return this.vehicles.cancelMaintenance(actorOf(user), id, stayId, dto);
   }
 
   @Get('vehicles/:id/documents')

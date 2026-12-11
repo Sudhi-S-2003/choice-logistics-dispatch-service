@@ -73,6 +73,19 @@ export class CreateTripDto {
 const TRIP_SORT = ['createdAt'] as const;
 const STAGING_SORT = ['createdAt', 'grandTotal', 'orderNo'] as const;
 
+/** The most closed trips the dispatch board shows beside the open ones (GET /dispatch/board?closed=). */
+export const BOARD_CLOSED_MAX = 20;
+
+/** GET /dispatch/board: the open trips, and the last `closed` closed ones (0 to BOARD_CLOSED_MAX, none by default). */
+export class TripBoardQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(BOARD_CLOSED_MAX)
+  closed: number = 0;
+}
+
 export class ListTripsQueryDto extends CursorPaginationQueryDto {
   // One or more TripStatus values, comma-separated
   @CsvIn(Object.values(TripStatus))

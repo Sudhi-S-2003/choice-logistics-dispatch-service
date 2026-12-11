@@ -1,9 +1,12 @@
 import { Controller, Get, Post, Put, Body, Param, Query, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { DispatchService, Actor } from './dispatch.service';
+import { TripHistoryService } from './trip-history.service';
+import { DispatchHistoryQueryDto, TripHistoryQueryDto } from './dto/history.dto';
 import {
   CreateTripDto,
   ListTripsQueryDto,
+  TripBoardQueryDto,
   OverrideOptionsQueryDto,
   ListStagingQueryDto,
   ResequenceTripDto,
@@ -31,7 +34,10 @@ export const canOverride = (user: RequestUser) => (user.permissions ?? []).some(
 @Controller('dispatch')
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 export class DispatchController {
-  constructor(private readonly dispatch: DispatchService) {}
+  constructor(
+    private readonly dispatch: DispatchService,
+    private readonly trail: TripHistoryService,
+  ) {}
 
   // Verified (and returned-to-depot) delivery orders waiting for a vehicle (paginated)
   @Get('staging')
@@ -50,6 +56,13 @@ export class DispatchController {
   @RequirePermissions(PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.TRIP_READ)
   async listTrips(@CompanyId() companyId: string, @Query() query: ListTripsQueryDto) {
     return this.dispatch.listTrips(companyId, query);
+  }
+
+  // The dispatch board (A6): every open trip of the book with its stops summarised, and the last few closed, in one answer
+  @Get('board')
+  @RequirePermissions(PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.TRIP_READ)
+  async board(@CompanyId() companyId: string, @Query() query: TripBoardQueryDto) {
+    return this.dispatch.board(companyId, query);
   }
 
   // Step 1: assign orders to a vehicle and driver (LOADING)
@@ -76,6 +89,21 @@ export class DispatchController {
   @RequirePermissions(PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.TRIP_READ)
   async getTrip(@CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string) {
     return this.dispatch.getTrip(id, companyId);
+  }
+
+  // 0.2.0 step 5-15: one trip's dispatch trail, newest first, a page or a cursor at a time (trip_audit_logs_tripId_at_id_idx)
+  @Get('trips/:id/history')
+  @RequirePermissions(PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.TRIP_READ)
+  async tripHistory(@CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Query() query: TripHistoryQueryDto) {
+    return this.trail.ofTrip(companyId, id, query);
+  }
+
+  // 0.2.0 step 5-15: the book's dispatch trail, or one order's (?orderId=), newest first (trip_audit_logs_companyId_at_id_idx,
+  // trip_audit_logs_orderId_at_id_idx)
+  @Get('history')
+  @RequirePermissions(PERMISSIONS.MANIFEST_ASSIGN, PERMISSIONS.TRIP_READ)
+  async history(@CompanyId() companyId: string, @Query() query: DispatchHistoryQueryDto) {
+    return this.trail.ofBook(companyId, query);
   }
 
   // A handover closed in auth-staff-service moves the driver here, before the trip starts

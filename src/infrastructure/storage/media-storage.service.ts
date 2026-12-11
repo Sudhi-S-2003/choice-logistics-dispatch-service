@@ -1,12 +1,19 @@
-import { Injectable, PayloadTooLargeException, UnprocessableEntityException } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Logger, NotFoundException, PayloadTooLargeException, ServiceUnavailableException, UnprocessableEntityException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
-import { promises as fs } from 'fs';
-import * as path from 'path';
+import { Readable } from 'stream';
 import { ERROR_CODES } from '../../common/constants/business.constants';
+import { IStorageProvider, STORAGE_PROVIDER, StorageKeys, StorageObjectMissing } from './storage.provider';
 
 const DATA_URL = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\s]+)$/;
 const HTTP_URL = /^https?:\/\/\S+$/;
+/** A stored photo's file name, as store() makes it: never a path. */
+export const PHOTO_FILE = /^[A-Za-z0-9_-]{1,120}\.(jpeg|png|webp)$/;
+const CONTENT_TYPE: Record<string, string> = { jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
+
+/** The store refused or could not be reached (12 Dec 2026): 503 STORAGE_UNAVAILABLE, as document-scan and support answer; nothing was recorded. */
+const unavailable = () => new ServiceUnavailableException({ error: ERROR_CODES.STORAGE_UNAVAILABLE, message: 'The photo store is unavailable; nothing was recorded, so try again' });
+const why = (err: unknown) => (err as { name?: string; Code?: string; code?: string })?.Code ?? (err as { code?: string })?.code ?? (err as { name?: string })?.name ?? 'unknown';
 
 /** The bytes decide what a photo is: the data URL's type comes from the client. */
 function sniffImage(bytes: Buffer): 'jpeg' | 'png' | 'webp' | null {
@@ -17,20 +24,23 @@ function sniffImage(bytes: Buffer): 'jpeg' | 'png' | 'webp' | null {
 }
 
 /**
- * Stores POD and cheque photos. Base64 data URLs from the driver app are written to local disk
- * (MEDIA_STORAGE_DIR) and replaced by a URL; http(s) URLs from an upload service are kept as-is.
- * Swap the disk write for the S3 object store without changing callers.
+ * POD and cheque photos (0.2.0 F4). A base64 data URL from the driver app is stored through the storage provider (Silo, the S3
+ * store in this cluster, in production; local disk outside it) under a key this service makes, and replaced by the photo's own
+ * path here, `/logistics/photos/<tripId>/<file>`, which only GET /logistics/photos reads, with its permission and book checked.
+ * An http(s) URL from an upload service is kept as it is.
  */
 @Injectable()
 export class MediaStorageService {
-  private readonly dir: string;
+  private readonly logger = new Logger(MediaStorageService.name);
   private readonly publicBase: string;
   private readonly maxBytes: number;
   private readonly urlHosts: string[];
 
-  constructor(config: ConfigService) {
-    this.dir = path.resolve(config.get<string>('MEDIA_STORAGE_DIR', './storage/media'));
-    this.publicBase = config.get<string>('MEDIA_PUBLIC_BASE_URL', '/media').replace(/\/$/, '');
+  constructor(
+    config: ConfigService,
+    @Inject(STORAGE_PROVIDER) private readonly storage: IStorageProvider,
+  ) {
+    this.publicBase = config.get<string>('MEDIA_PUBLIC_BASE_URL', '/logistics/photos').replace(/\/$/, '');
     this.maxBytes = Number(config.get<string>('MEDIA_MAX_BYTES', String(8 * 1024 * 1024)));
     this.urlHosts = (config.get<string>('MEDIA_ALLOWED_URL_HOSTS') ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
   }
@@ -53,10 +63,10 @@ export class MediaStorageService {
   }
 
   /**
-   * Persists an image reference and returns the URL to store. `errorCode` is raised when the
-   * value is not an image (e.g. POD_PHOTO_MANDATORY / CHEQUE_PHOTO_MANDATORY).
+   * Persists an image reference for a trip and returns what to store on the row. `errorCode` is raised when the value is not
+   * an image (POD_PHOTO_MANDATORY, CHEQUE_PHOTO_MANDATORY).
    */
-  async store(value: string | undefined | null, folder: string, name: string, errorCode: string): Promise<string> {
+  async store(value: string | undefined | null, tripId: string, name: string, errorCode: string): Promise<string> {
     const v = value?.trim() ?? '';
     if (this.isAllowedUrl(v)) return v;
 
@@ -80,12 +90,42 @@ export class MediaStorageService {
     if (!ext) {
       throw new UnprocessableEntityException({ error: errorCode, message: 'That file is not a JPEG, PNG or WebP photo' });
     }
-    const safeFolder = folder.replace(/[^A-Za-z0-9_-]/g, '_');
     // Random: a cheque photo must not be reachable by guessing an order number and a time
-    const fileName = `${name.replace(/[^A-Za-z0-9_-]/g, '_')}-${randomUUID()}.${ext}`;
-    const targetDir = path.join(this.dir, safeFolder);
-    await fs.mkdir(targetDir, { recursive: true });
-    await fs.writeFile(path.join(targetDir, fileName), buffer);
-    return `${this.publicBase}/${safeFolder}/${fileName}`;
+    const fileName = `${name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)}-${randomUUID()}.${ext}`;
+    try {
+      await this.storage.put(StorageKeys.photo(tripId, fileName), Readable.from(buffer), { contentType: CONTENT_TYPE[ext] });
+    } catch (err) {
+      if (err instanceof HttpException) throw err;
+      // Never the key's secret or the object's bytes: the store's error code only
+      this.logger.error(`Storing a photo of trip ${tripId} failed: ${why(err)}`);
+      throw unavailable();
+    }
+    return `${this.publicBase}/${tripId}/${fileName}`;
+  }
+
+  /**
+   * Removes photos store() kept for a delivery that was then not recorded (its transaction refused or failed), so none is left with no
+   * row pointing at it. Best effort: a photo that cannot be removed is logged and left. A URL that is not one of ours is ignored.
+   */
+  async discard(urls: string[]): Promise<void> {
+    for (const url of urls) {
+      const m = url.startsWith(`${this.publicBase}/`) ? /^([A-Za-z0-9-]+)\/([^/]+)$/.exec(url.slice(this.publicBase.length + 1)) : null;
+      if (!m || !PHOTO_FILE.test(m[2])) continue;
+      await this.storage.delete(StorageKeys.photo(m[1], m[2])).catch((err) => this.logger.warn(`A photo of trip ${m[1]} was kept, not removed: ${why(err)}`));
+    }
+  }
+
+  /** A stored photo of a trip, for GET /logistics/photos (the caller checked the trip). Missing is 404 PHOTO_NOT_FOUND. */
+  async read(tripId: string, fileName: string): Promise<{ body: Readable; contentType: string }> {
+    const ext = PHOTO_FILE.exec(fileName)?.[1];
+    if (!ext) throw new NotFoundException({ error: ERROR_CODES.PHOTO_NOT_FOUND, message: 'No such photo' });
+    try {
+      return { body: await this.storage.get(StorageKeys.photo(tripId, fileName)), contentType: CONTENT_TYPE[ext] };
+    } catch (err) {
+      if (err instanceof StorageObjectMissing) throw new NotFoundException({ error: ERROR_CODES.PHOTO_NOT_FOUND, message: 'No such photo' });
+      if (err instanceof HttpException) throw err;
+      this.logger.error(`Reading a photo of trip ${tripId} failed: ${why(err)}`);
+      throw unavailable();
+    }
   }
 }
