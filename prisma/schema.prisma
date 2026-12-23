@@ -340,7 +340,7 @@ model ProofOfDelivery {
   driverId        String @db.Uuid
   receiverName    String
   podPhotoUrl     String
-  // What the phone reported, when it could: a delivery never waits for GPS. Lat and lng are filled when it reads as "lat,lng"
+  // What the phone reported, when it could: a delivery never waits for GPS. Lat and lng are filled when the text reads as a position (parseGeo)
   geo             String?
   geoLat          Decimal?             @db.Decimal(9, 6)
   geoLng          Decimal?             @db.Decimal(9, 6)

@@ -81,7 +81,7 @@ export class DocumentsService {
       loadCheckedBy: name(trip.loadCheckedBy) ?? (trip.loadCheckedBy ? trip.loadCheckedBy : null),
       stops: stops.map((s) => this.stop(s, s.invoiceNo ? undefined : held.get(s.orderId))),
     };
-    return this.render.render('trip-manifest', { companyId, docId: trip.id, version: `${trip.status}:${changed.toISOString()}${came > 0 ? `:${came}` : ''}`, data });
+    return this.render.render('trip-manifest', { companyId, docId: trip.id, version: `${trip.status}:${changed.toISOString()}${came > 0 ? `:${came}` : ''}`, final: !!trip.releasedAt, data });
   }
 
   private stop(s: StopDetail, held?: OrderDocuments) {

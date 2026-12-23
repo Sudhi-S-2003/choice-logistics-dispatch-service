@@ -109,7 +109,7 @@ const silent = () =>
         init.signal.addEventListener('abort', () => (clearTimeout(keep), (aborted = true), reject(init.signal.reason)), { once: true });
       }),
   );
-const REQUEST = { companyId: 'CTL', docId: 'trip-1', version: 'v1', data: { any: 'thing' } };
+const REQUEST = { companyId: 'CTL', docId: 'trip-1', version: 'v1', final: true, data: { any: 'thing' } };
 
 async function refuses(run: () => Promise<unknown>, status: number, code?: string, message?: RegExp) {
   try {
@@ -135,6 +135,7 @@ async function main() {
     assert.strictEqual(req.companyId, 'CTL');
     assert.strictEqual(req.docId, 'trip-1');
     assert.strictEqual(req.version, 'OUT_FOR_DELIVERY:2026-12-01T19:15:00.000Z', 'the latest change, a stop delivered after release');
+    assert.strictEqual(req.final, true);
     const d = req.data;
     assert.strictEqual(d.tripNo, 'TRIP-2026-0012');
     assert.strictEqual(d.kind, 'MANIFEST');
@@ -163,6 +164,7 @@ async function main() {
     const { service, sent } = harness({ trip: { ...TRIP, status: 'LOAD_CHECKED', releasedAt: null } });
     await service.manifest(DISPATCH, 'trip-1', 'CTL');
     assert.strictEqual(sent[0].req.data.kind, 'LOADING_LIST');
+    assert.strictEqual(sent[0].req.final, false, 'a loading list is a draft (0.3.0 part D)');
     assert.strictEqual(sent[0].req.data.releasedAt, null);
   });
 

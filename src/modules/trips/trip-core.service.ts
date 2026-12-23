@@ -28,7 +28,8 @@ export const TRIP_DETAIL_INCLUDE = {
   recordedYard: true,
   stops: {
     orderBy: { priority: 'asc' },
-    include: { lines: { orderBy: { sku: 'asc' } }, pod: { include: { collections: true } } },
+    // An item can be on an order twice, once a godown: the line id keeps the two in place when one is ticked
+    include: { lines: { orderBy: [{ sku: 'asc' }, { orderLineId: 'asc' }] }, pod: { include: { collections: true } } },
   },
 } satisfies Prisma.DeliveryTripInclude;
 

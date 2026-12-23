@@ -23,11 +23,12 @@ import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
 import { countOf, plural } from '../../common/utils/plural.util';
 import { toDbDate } from '../../common/utils/date.util';
 
-const GEO = /^\s*(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$/;
+// "8.5241,76.9366", or as the driver's screen writes it: "8.5241° N, 76.9366° E (±12 m)"
+const GEO = /^\s*(-?\d{1,2}(?:\.\d+)?)(?:° N)?\s*,\s*(-?\d{1,3}(?:\.\d+)?)(?:° E)?(?: \(±\d+ m\))?\s*$/;
 const NO_YARD = 'No yard recorded';
 
-/** Numbers only when the phone gave plain "lat,lng"; the text is kept either way. */
-function parseGeo(text: string | null) {
+/** The position as numbers when the text reads as one; the text is kept either way. */
+export function parseGeo(text: string | null) {
   const m = text ? GEO.exec(text) : null;
   return m && Math.abs(Number(m[1])) <= 90 && Math.abs(Number(m[2])) <= 180 ? { geoLat: dec(m[1]), geoLng: dec(m[2]) } : {};
 }

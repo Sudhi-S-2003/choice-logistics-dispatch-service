@@ -24,7 +24,7 @@ import { DeliverOrderDto, MyTripsQueryDto } from '../src/modules/driver/dto/driv
 import { boundedList } from '../src/common/dto/bounded-list';
 import { encodeCursor } from '../src/common/dto/cursor';
 import { SecurityService } from '../src/modules/security/security.service';
-import { DriverService } from '../src/modules/driver/driver.service';
+import { DriverService, parseGeo } from '../src/modules/driver/driver.service';
 import { MediaStorageService } from '../src/infrastructure/storage/media-storage.service';
 import { StorageObjectMissing } from '../src/infrastructure/storage/storage.provider';
 import { invoicedByEarlierAttempt, Paper, StopPapersService } from '../src/modules/trips/stop-papers.service';
@@ -33,7 +33,7 @@ import { expiredEwayRefusal, InvoiceMintingService } from '../src/modules/trips/
 import { settlingAsOutage } from '../src/modules/trips/order-events.consumer';
 import { isRefusal, isTransient } from '../src/infrastructure/messaging/parked-events';
 import { ListTripsQueryDto, OverrideOptionsQueryDto } from '../src/modules/dispatch/dto/dispatch.dto';
-import { TripCoreService } from '../src/modules/trips/trip-core.service';
+import { TRIP_DETAIL_INCLUDE, TripCoreService } from '../src/modules/trips/trip-core.service';
 import { OrderReaderService } from '../src/infrastructure/readers/order-reader.service';
 import { ACTIVE_TRIP_STATUSES, KAFKA_EVENTS, LIVE_STOP_STATUSES, PRE_RELEASE_STATUSES } from '../src/common/constants/business.constants';
 import { ComplianceReaderService } from '../src/infrastructure/readers/compliance-reader.service';
@@ -113,6 +113,12 @@ async function main() {
     assert.strictEqual((await svc.deliver(SURESH, 'o1', body())).collected, 1200);
     pod = null;
     await refuses(() => svc.deliver(SURESH, 'o1', body({ sourceRequestId: undefined })), 409, 'TRIP_INVALID_STATE');
+  });
+
+  await check('the POD keeps the position as numbers too, as the driver\'s screen writes it or plain; other text has none', async () => {
+    const read = (text: string | null) => Object.values(parseGeo(text)).map(String);
+    for (const text of ['8.5241° N, 76.9366° E (±12 m)', '8.5241,76.9366']) assert.deepStrictEqual(read(text), ['8.5241', '76.9366'], text);
+    for (const text of [null, 'near the hotel', '95.1° N, 76.9° E (±12 m)']) assert.deepStrictEqual(read(text), [], String(text));
   });
 
   await check('the same key on another order is refused, and another driver\'s key is not theirs', async () => {
@@ -605,6 +611,38 @@ async function main() {
     assert.deepStrictEqual([...documents], [['o1', { invoiceNo: 'CW-1', irn: 'IRN', ewbNo: null }]]);
     reader.pool = { query: async () => { throw new Error('connection refused'); } };
     assert.strictEqual((await withLogs(() => (reader as OrderReaderService).documentsOf(['o1']))).size, 0);
+  });
+
+  await check('the load check: a trip\'s lines keep one order, and before the release each says its godown; an outage says none', async () => {
+    assert.deepStrictEqual(TRIP_DETAIL_INCLUDE.stops.include.lines.orderBy, [{ sku: 'asc' }, { orderLineId: 'asc' }], 'two lines of one item never swap places');
+    const reader = Object.create(OrderReaderService.prototype) as any;
+    let reads = 0;
+    reader.pool = {
+      query: async (sql: string, params: unknown[]) => {
+        reads += 1;
+        assert.match(sql, /SELECT line_id, godown_id FROM v_dispatch_order_lines WHERE order_id = ANY\(\$1::uuid\[\]\) LIMIT \d+/);
+        assert.deepStrictEqual(params, [['o1']]);
+        return { rows: [{ line_id: 'l1', godown_id: 'main' }, { line_id: 'l2', godown_id: 'wm' }] };
+      },
+    };
+    reader.documentsOf = async () => new Map();
+    const svc = Object.create(DispatchService.prototype) as any;
+    svc.orders = reader;
+    svc.staff = { namesOf: async () => new Map() };
+    svc.complianceView = { enabled: false };
+    const godownsAt = async (status: string) => {
+      const lines = ['l1', 'l2', 'l3'].map((lineId) => ({ lineId, sku: 'S1' }));
+      const stops = [{ orderId: 'o1', invoiceNo: null, invoicedAt: null, irn: null, ewbNo: null, papersMissing: [], lines }];
+      svc.core = { findCompanyTripOrThrow: async () => ({}), toTripView: () => ({ tripId: 't1', status, driverId: 'd', collectorId: null, securityId: null, loadCheckedBy: null, releasedBy: null, stops }) };
+      return (await (svc as DispatchService).getTrip('t1', 'CTL')).stops[0].lines.map((l: any) => l.godownId);
+    };
+    assert.deepStrictEqual(await godownsAt('LOADING'), ['main', 'wm', null]);
+    assert.deepStrictEqual(await godownsAt('LOAD_CHECKED'), ['main', 'wm', null]);
+    reads = 0;
+    assert.deepStrictEqual(await godownsAt('STAGED'), [undefined, undefined, undefined]);
+    assert.strictEqual(reads, 0, 'after the release nothing is read');
+    reader.pool = { query: async () => { throw new Error('connection refused'); } };
+    assert.deepStrictEqual(await withLogs(() => godownsAt('LOADING')), [null, null, null], 'the load check opens all the same');
   });
 
   await check('trip papers (D-N6): start and delivery wait for the invoice, the IRN and the e-Way Bill, read what came since from the order, and a cancelled or refused one is not there', async () => {

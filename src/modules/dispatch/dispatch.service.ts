@@ -161,10 +161,17 @@ export class DispatchService {
 
   async getTrip(id: string, companyId: string) {
     const view = this.core.toTripView(await this.core.findCompanyTripOrThrow(id, companyId));
-    const [documented, eway] = await Promise.all([this.withDocuments(view.stops), this.withEwayBill(companyId, view.stops)]);
+    // Until the release a line says which godown it was picked in: the load check tells two lines of one item apart by it
+    const loading = (PRE_RELEASE_STATUSES as string[]).includes(view.status);
+    const [documented, eway, godowns] = await Promise.all([
+      this.withDocuments(view.stops),
+      this.withEwayBill(companyId, view.stops),
+      loading ? this.orders.godownsOf(view.stops.map((s) => s.orderId)) : null,
+    ]);
     const stops = documented.map((s, i) => {
       const { ewayBillNeeded, ewayStatus, ewayBillId, ewayValidUpto, ewayExtendableUntil, ewayExpired } = eway[i];
-      return { ...s, ewayBillNeeded, ewayStatus, ewayBillId, ewayValidUpto, ewayExtendableUntil, ewayExpired };
+      const lines = godowns ? s.lines.map((l) => ({ ...l, godownId: godowns.get(l.lineId) ?? null })) : s.lines;
+      return { ...s, lines, ewayBillNeeded, ewayStatus, ewayBillId, ewayValidUpto, ewayExtendableUntil, ewayExpired };
     });
     return this.withNames({ ...view, stops });
   }

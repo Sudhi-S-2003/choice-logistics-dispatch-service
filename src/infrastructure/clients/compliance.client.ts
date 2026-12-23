@@ -60,6 +60,9 @@ export interface GeneratedDocuments {
 /**
  * Command client for compliance-einvoice-service (sequential invoice, IRN & QR, e-Way Bill).
  */
+// Longer than compliance waits for the government portal (28 s), so its answer is read
+const PORTAL_TIMEOUT_MS = 30_000;
+
 @Injectable()
 export class ComplianceClient {
   private readonly baseUrl: string;
@@ -101,7 +104,7 @@ export class ComplianceClient {
     });
   }
 
-  /** Part B: the goods go out on another vehicle. Same invoice, same e-Way Bill number. */
+  /** Part B: the goods go out on another vehicle. Same invoice, same e-Way Bill number. Compliance waits for the portal's answer. */
   updateEwayVehicle(token: string, companyId: string, ewayBillId: string, body: { vehicleNo: string; reasonCode: string; remark?: string }) {
     // tallyAlter (0.2.0 piece 13a): REQUESTED when the sale's voucher, waiting or in Tally, must follow the new vehicle; null when not
     return callDownstream<{ vehicleNo?: string; partB?: { vehicleNo: string; updatedAt: string | null }; tallyAlter?: string | null }>({
@@ -112,7 +115,7 @@ export class ComplianceClient {
       token,
       companyId,
       body,
-      timeoutMs: this.timeoutMs,
+      timeoutMs: Math.max(this.timeoutMs, PORTAL_TIMEOUT_MS),
     });
   }
 }

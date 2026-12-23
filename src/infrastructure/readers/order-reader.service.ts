@@ -248,6 +248,22 @@ export class OrderReaderService implements OnModuleDestroy {
     }
   }
 
+  /** The godown each of these orders' lines was picked in, by line id. Like documentsOf, an outage reads as nothing known. */
+  async godownsOf(orderIds: string[]): Promise<Map<string, string>> {
+    if (orderIds.length === 0) return new Map();
+    try {
+      const rows = await readQuery<{ line_id: string; godown_id: string }>(
+        this.pool,
+        'choice_order_db',
+        `SELECT line_id, godown_id FROM v_dispatch_order_lines WHERE order_id = ANY($1::uuid[]) LIMIT ${MAX_LINES_READ}`,
+        [inList(orderIds)],
+      );
+      return new Map(rows.map((r) => [r.line_id, r.godown_id]));
+    } catch {
+      return new Map();
+    }
+  }
+
   /** The same documents, whole, for a truck about to leave or a delivery: a read that fails throws 503, never a guess. */
   async papersOf(orderIds: string[]): Promise<Map<string, OrderPapers>> {
     const unique = [...new Set(orderIds.filter(Boolean))];
@@ -267,7 +283,7 @@ export class OrderReaderService implements OnModuleDestroy {
       this.pool,
       'choice_order_db',
       `SELECT line_id, order_id, sku, item_name, uom, godown_id, requested_qty, verified_qty
-         FROM v_dispatch_order_lines WHERE order_id = ANY($1::uuid[]) ORDER BY order_id, sku LIMIT ${MAX_LINES_READ}`,
+         FROM v_dispatch_order_lines WHERE order_id = ANY($1::uuid[]) ORDER BY order_id, sku, line_id LIMIT ${MAX_LINES_READ}`,
       [inList(orderIds)],
     );
     return rows.map((r) => ({
